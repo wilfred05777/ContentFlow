@@ -1,0 +1,58 @@
+# Python and local tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Credentials and browser state
+.env
+.env.*
+!.env.example
+credentials*.json
+client_secret*.json
+token*.json
+storage_state*.json
+*.pem
+*.key
+.aws/
+browser_profile/
+browser_profiles/
+playwright/.auth/
+test-results/
+playwright-report/
+*.har
+
+# Local runtime records and generated files
+/data/
+/logs/
+/output/
+/downloads/
+*.tmp
+*.temp
+*.part
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.mp4
+*.crdownload
+
+# Separate InventoryCore planning documents
+/InventoryCore-Phase-4A/
+
+# Windows and editors
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

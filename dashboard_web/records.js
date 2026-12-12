@@ -1,0 +1,317 @@
+﻿"use strict";
+
+let recordPage = null, recordRequest = 0, recordSearchTimer;
+let renderedGroupKey = "";
+
+function recordStatus(record) {
+  if (!record.job) return {eligible: "Eligible", registered: "Registered", invalid: "Invalid"}[record.kind];
+  return record.job.status === "blocked" ? "Blocked" : jobLabel(record.job.status);
+}
+
+function recordFinding(record) {
+  const error = record.job?.error;
+  const capacity = /capacity|maximum number of notebooks|notebook limit/i.test(error || "");
+  return [record.findings.join(" "), capacity ? "The account has reached its Notebook capacity." : "", error]
+    .filter(Boolean).join(" ");
+}
+
+function recordTick(record) {
+  const tick = node("input");
+  tick.type = "checkbox";
+  tick.className = "record-select";
+  tick.dataset.row = record.row;
+  tick.checked = quickPicked.has(record.row);
+  tick.disabled = record.kind !== "eligible";
+  tick.setAttribute("aria-label", "Select physical row " + record.row);
+  if (tick.disabled) tick.setAttribute("aria-description", recordFinding(record));
+  tick.onchange = () => {
+    if (tick.checked) quickPicked.add(record.row); else quickPicked.delete(record.row);
+    selectionChanged();
+  };
+  const label = node("label");
+  label.className = "record-toggle";
+  label.append(tick);
+  return label;
+}
+
+function recordBadge(record) {
+  const badge = node("span", recordStatus(record));
+  badge.className = "status-chip";
+  badge.dataset.status = record.job?.status || record.kind;
+  return badge;
+}
+
+function recordAction(record) {
+  if (record.kind !== "eligible") return "—";
+  if (quickPlan.quick.operation === "queue_download") return "Download completed video";
+  return record.inputs.notebook_url ? "Use existing notebook" : "Create notebook and generate Short";
+}
+
+function recordPrompt(prompt) {
+  if (!prompt) return null;
+  const detail = node("details");
+  detail.append(node("summary", "Show prompt"), node("pre", prompt));
+  return detail;
+}
+
+function recordValues(record) {
+  const input = record.inputs, dl = node("dl");
+  dl.className = "record-details";
+  const entries = [
+    ["Source URL", input.source_url && link(input.source_url, input.source_url)],
+    ["Generation prompt", input.prompt && node("pre", input.prompt)],
+    ["Notebook URL", input.notebook_url && link(input.notebook_url, input.notebook_url)],
+    ["Planned action", recordAction(record)],
+    ["Expected filename", record.filename?.replace("{title}", "[video title]")],
+    ["Validation", recordFinding(record) || "Ready"]
+  ];
+  for (const [label, value] of entries) if (value) {
+    const dd = node("dd");
+    if (value instanceof Node) dd.append(value); else dd.textContent = value;
+    dl.append(node("dt", label), dd);
+  }
+  return dl;
+}
+
+function recordButtons(record) {
+  const actions = node("div");
+  actions.className = "record-actions";
+  if (record.job) actions.append(button("Review job", () => openRecordDialog(record, false)));
+  else if (record.kind !== "registered") actions.append(button("Edit", () => openRecordDialog(record, true)));
+  return actions;
+}
+
+function renderRecordCard(record) {
+  const card = node("article");
+  card.className = "record-card";
+  const title = node("div");
+  title.className = "record-card-title";
+  title.append(recordTick(record), node("strong", "Sequence " + (record.inputs.sequence || "—") + " · Row " + record.row),
+    recordBadge(record));
+  const detail = node("details");
+  detail.append(node("summary", "Record details"), recordValues(record));
+  card.append(title, node("h3", record.inputs.label || "Untitled record"),
+    node("p", recordFinding(record) || (record.edited ? "Local changes saved" : "Ready")), detail, recordButtons(record));
+  return card;
+}
+
+function drawRecordPage() {
+  const data = recordPage;
+  $("quick-rows").replaceChildren(...data.records.map(record => {
+    const input = record.inputs;
+    return row(recordTick(record), record.row, input.sequence, input.label,
+      input.source_url && link(input.source_url, input.source_url), recordPrompt(input.prompt),
+      input.notebook_url && link(input.notebook_url, input.notebook_url), recordAction(record), recordBadge(record),
+      recordFinding(record) || (record.edited ? "Ready · locally edited" : "Ready"),
+      record.filename?.replace("{title}", "[video title]"), recordButtons(record));
+  }));
+  $("record-cards").replaceChildren(...data.records.map(renderRecordCard));
+  if (!data.records.length) {
+    const empty = row("No records match these filters.");
+    empty.firstElementChild.colSpan = 12;
+    $("quick-rows").append(empty);
+    $("record-cards").append(node("p", "No records match these filters."));
+  }
+  $("record-page").value = data.page;
+  $("record-page").max = data.pages;
+  $("record-page-total").textContent = "of " + data.pages;
+  $("quick-prev").disabled = data.page === 1;
+  $("quick-next").disabled = data.page === data.pages;
+  updateRecordSummary();
+}
+
+function updateRecordSummary() {
+  if (!quickPlan || !recordPage) return;
+  const d = recordPage;
+  $("quick-summary").textContent = `${quickPlan.source} / ${quickPlan.worksheet}. ${d.total} matching · ${d.records.length} visible · ${quickPicked.size} selected. `
+    + `${d.totals.eligible} eligible · ${d.totals.invalid} invalid · ${d.totals.registered} registered · ${d.totals.blocked} blocked · ${d.totals.completed} completed.`
+    + (quickPlan.missing_sequences.length ? " Sequences not found: " + quickPlan.missing_sequences.join(", ") : "")
+    + (quickPlan.override_conflicts ? ` ${quickPlan.override_conflicts} local edits conflict with changed source rows.` : "");
+  $("record-pick-page").disabled = !d.records.some(record => record.kind === "eligible" && !quickPicked.has(record.row));
+  $("record-pick-all").disabled = d.eligible_rows.every(row => quickPicked.has(row));
+  $("record-clear").disabled = !quickPicked.size;
+}
+
+function selectionChanged() {
+  $("quick-approval").checked = false;
+  document.querySelectorAll(".record-select").forEach(tick => tick.checked = quickPicked.has(Number(tick.dataset.row)));
+  updateRecordSummary();
+  updateQuickStart();
+}
+
+function drawExecutionGroups() {
+  if (!quickPlan || !quickPicked.size) {
+    $("record-execution").textContent = "Preview the worksheet and select eligible records to build the execution plan.";
+    $("record-start-help").textContent = "";
+    $("record-groups").hidden = true;
+    return;
+  }
+  const size = quickPlan.config.batch_size, count = Math.ceil(quickPicked.size / size);
+  $("record-execution").textContent = `${quickPicked.size} records · ${count} ${count === 1 ? "batch" : "batches"} · up to ${quickPlan.config.concurrency} concurrent jobs. `
+    + `Output ${quickPlan.output_dir}. Filename ${quickPlan.filename_template}.`;
+  $("record-start-help").textContent = active() ? "Wait for the active batch to finish."
+    : count > 1 ? "The first batch starts now. Remaining approved groups wait in Jobs for you to start."
+    : state?.live && !$("quick-approval").checked ? "Approve the checked records and Notebook account to start." : "";
+  $("record-groups").hidden = false;
+  if (!$("record-groups").open) return;
+  const ordered = [...quickPicked].sort((a, b) => a - b), key = size + ":" + ordered.join(",");
+  if (key === renderedGroupKey) return;
+  renderedGroupKey = key;
+  const groups = [];
+  for (let start = 0; start < ordered.length; start += size) {
+    groups.push(node("li", "Worksheet rows " + ordered.slice(start, start + size).join(", ")));
+  }
+  $("record-group-list").replaceChildren(...groups);
+}
+$("record-groups").ontoggle = drawExecutionGroups;
+
+async function loadRecordPage(page = 1) {
+  if (!quickPlan) return;
+  const plan = quickPlan, path = workspacePath(), request = ++recordRequest;
+  const query = new URLSearchParams({
+    page, size: $("record-size").value, search: $("record-search").value, status: $("record-status").value,
+    eligible_only: $("quick-target").value === "eligible"
+  });
+  $("record-feedback").textContent = "Loading records…";
+  try {
+    const result = await api(path + "quick/" + plan.id + "/records?" + query);
+    if (plan !== quickPlan || request !== recordRequest) return;
+    recordPage = result;
+    const eligible = new Set(result.eligible_rows);
+    for (const row of quickPicked) if (!eligible.has(row)) quickPicked.delete(row);
+    drawRecordPage();
+    $("record-feedback").textContent = "";
+    updateQuickStart();
+  } catch (error) {
+    if (plan === quickPlan && request === recordRequest) $("record-feedback").textContent = error.message;
+  }
+}
+
+async function previewRecords(page = 1) {
+  if (!$("quick-config").reportValidity()) return;
+  invalidateQuick(false);
+  const revision = quickRevision, path = workspacePath(), data = readQuick();
+  $("quick-summary").textContent = "Validating records…";
+  try {
+    const plan = await api(path + "quick/preview?paged=true", "POST", data);
+    if (revision !== quickRevision || path !== workspacePath()) return;
+    quickPlan = plan;
+    $("quick-results").hidden = false;
+    $("record-source-refresh").hidden = !state?.live || !sourceList.find(s => s.id === data.source_id)?.link;
+    $("quick-details").textContent = JSON.stringify({config: plan.config, references: plan.references}, null, 2);
+    await loadRecordPage(page);
+  } catch (error) {
+    if (revision === quickRevision) $("quick-summary").textContent = error.message;
+  }
+}
+
+function openRecordDialog(record, editing) {
+  const dialog = $("record-dialog"), title = $("record-dialog-title"), content = $("record-dialog-content");
+  const plan = quickPlan;
+  title.textContent = editing ? "Edit row " + record.row : "Review job " + record.job.id + " · Sequence " + record.job.sequence;
+  content.replaceChildren();
+  if (!editing) {
+    content.append(recordBadge(record), recordValues(record));
+    if (record.job.notebook_url) content.append(link("Open existing notebook", record.job.notebook_url));
+    if (state.downloads.some(job => job.id === record.job.id)) {
+      content.append(link("Download file", `/api/projects/${projectId}/downloads/${record.job.id}`, true));
+    }
+    content.append(node("p", "Jobs preserves the original Notebook profile and saved checkpoint."),
+      button("Open job in Jobs", () => { dialog.close(); reviewJob(record.job.id, record.job.sequence); }));
+    if (retryable.has(record.job.status) && !active()) {
+      const action = record.job.status === "failed" ? "Select for retry in Jobs" : "Select for review in Jobs";
+      content.append(button(action, () => {
+        dialog.close();
+        reviewJob(record.job.id, record.job.sequence, true);
+      }));
+    }
+  } else {
+    const form = node("form"), feedback = node("p"), originalInputs = new Map();
+    feedback.setAttribute("role", "status");
+    const fields = [["label", "Topic"], ["sequence", "Sequence"], ["notebook_url", "Existing notebook URL"]];
+    if (plan.quick.operation === "queue_video") fields.push(["source_url", "Source URL"], ["prompt", "Generation prompt"]);
+    for (const [key, labelText] of fields) {
+      const label = node("label", labelText), input = node(key === "prompt" ? "textarea" : "input");
+      input.name = key;
+      const value = record.local_values?.[key] ?? record.values[key];
+      input.value = value ?? "";
+      originalInputs.set(key, {displayed: input.value, exact: value ?? ""});
+      label.append(input);
+      form.append(label);
+      if (record.edited && String(record.values[key] ?? "") !== input.value) {
+        const original = node("details");
+        original.append(node("summary", "Imported " + labelText), node("pre", record.values[key] ?? ""));
+        form.append(original);
+      }
+    }
+    const actions = node("div"), save = node("button", "Save local edits");
+    actions.className = "toolbar";
+    save.className = "primary";
+    const send = async values => {
+      if (quickPlan !== plan) { feedback.textContent = "Refresh the records before editing."; return; }
+      for (const control of actions.querySelectorAll("button")) control.disabled = true;
+      try {
+        await api(workspacePath() + "quick/records/" + record.row, "PUT", {plan_id: plan.id, values});
+        quickPicked.delete(record.row);
+        dialog.close();
+        await previewRecords(recordPage.page);
+      } catch (error) {
+        feedback.textContent = error.message;
+      } finally {
+        for (const control of actions.querySelectorAll("button")) control.disabled = false;
+      }
+    };
+    actions.append(save, button("Reset to source values", () => send({})), button("Cancel", () => dialog.close()));
+    form.onsubmit = event => {
+      event.preventDefault();
+      const values = [...new FormData(form)].map(([key, value]) => {
+        const original = originalInputs.get(key);
+        return [key, value === original.displayed ? original.exact : value];
+      });
+      send(Object.fromEntries(values));
+    };
+    form.append(feedback, actions);
+    content.append(form);
+  }
+  dialog.showModal();
+}
+
+$("quick-config").onsubmit = perform(() => previewRecords());
+$("record-refresh").onclick = perform(() => previewRecords(recordPage?.page));
+$("record-source-refresh").onclick = perform(async () => {
+  const plan = quickPlan, path = workspacePath(), control = $("record-source-refresh");
+  control.disabled = true;
+  $("record-feedback").textContent = "Reading the worksheet from Google Sheets…";
+  try {
+    const data = await api(path + `quick/source/${plan.quick.source_id}/${plan.quick.sheet}/refresh`, "POST");
+    if (quickPlan !== plan) return;
+    if (data.changed) quickPicked.clear();
+    await previewRecords(recordPage.page);
+    $("record-feedback").textContent = data.changed
+      ? `${data.changed} physical rows changed. Rows: ${data.rows.join(", ")}${data.changed > data.rows.length ? " (first 100)" : ""}. Review again before approving.`
+      : "Worksheet is current.";
+  } finally { control.disabled = false; }
+});
+$("record-scope").onchange = () => {
+  $("quick-target").value = $("record-scope").value;
+  drawQuickTarget();
+  invalidateQuick(false);
+};
+$("record-scope-value").oninput = () => {
+  $("quick-target-value").value = $("record-scope-value").value;
+  invalidateQuick(false);
+};
+$("record-search").oninput = () => {
+  clearTimeout(recordSearchTimer);
+  recordSearchTimer = setTimeout(() => loadRecordPage(), 220);
+};
+for (const id of ["record-status", "record-size"]) $(id).onchange = () => loadRecordPage();
+$("record-page").onchange = () => loadRecordPage(Math.max(1, Number($("record-page").value) || 1));
+$("quick-prev").onclick = () => loadRecordPage(recordPage.page - 1);
+$("quick-next").onclick = () => loadRecordPage(recordPage.page + 1);
+$("record-pick-page").onclick = () => {
+  recordPage.records.filter(record => record.kind === "eligible").forEach(record => quickPicked.add(record.row));
+  selectionChanged();
+};
+$("record-pick-all").onclick = () => { recordPage.eligible_rows.forEach(row => quickPicked.add(row)); selectionChanged(); };
+$("record-clear").onclick = () => { quickPicked.clear(); selectionChanged(); };

@@ -1,0 +1,234 @@
+"use strict";
+
+const quickRoles = {
+  sequence: "Sequence", source_url: "Blog or source URL", prompt: "Generation prompt",
+  label: "Topic (optional)", notebook_url: "Notebook URL", title: "Expected artifact title (optional)"
+};
+const quickManualFields = ["Sequence", "Topic", "Blog URL", "Generation prompt", "Notebook URL", "Artifact title"];
+const quickPicked = new Set();
+let quickSheets = [], quickPlan = null, quickRevision = 0, quickSourceRequest = 0;
+let quickBusy = false, manualRows = [];
+
+function updateQuickOutputHint() {
+  const project = state?.projects.find(item => item.id === projectId);
+  if (project) $("quick-output").placeholder = project.output_dir || state.settings.output_dir + "/" + project.prefix;
+}
+
+function updateQuickStart() {
+  const live = Boolean(state?.live);
+  const generating = $("quick-operation").value === "queue_video";
+  $("quick-format").textContent = generating ? "Short Video Overview" : "Existing completed Video Overview";
+  $("quick-approval-label").hidden = !live || !quickPicked.size;
+  $("quick-policy").textContent = !live ? "Demo mode. Downloads are synthetic MP4 test fixtures."
+    : "Live mode · " + notebookProfileName() + ". " + (generating
+      ? "Checked jobs may create or resume notebooks, import sources, submit Short videos, and download them."
+      : "Checked jobs open existing notebooks and download completed videos.");
+  $("quick-start").disabled = quickBusy || !quickPlan || !quickPicked.size || active()
+    || Boolean(quickPlan.missing_sequences.length)
+    || (live && (!$("quick-approval").checked || !notebookConnection || notebookConnection.busy
+      || quickPlan?.notebook_profile !== notebookConnection.selected));
+  if (typeof drawExecutionGroups === "function") drawExecutionGroups();
+}
+
+function invalidateQuick(clear = true) {
+  quickRevision++;
+  quickPlan = null;
+  if (clear) quickPicked.clear();
+  $("quick-approval").checked = false;
+  $("quick-results").hidden = true;
+  $("quick-summary").textContent = "";
+  updateQuickStart();
+}
+
+function clearQuick() {
+  quickSourceRequest++;
+  invalidateQuick();
+  $("quick-config").reset();
+  $("quick-project-form").hidden = true;
+  $("quick-operation").value = "queue_video";
+  $("quick-source").replaceChildren();
+  quickSheets = [];
+  drawQuickWorksheet();
+  clearManualRows();
+}
+
+async function loadQuickSources(reset) {
+  const path = workspacePath(), select = $("quick-source");
+  const preset = reset ? await api(path + "quick/preset") : null;
+  if (path !== workspacePath()) return;
+  const current = select.value;
+  const favorite = sourceList.find(source => source.sheets.some(sheet => sheet.name.trim().toLowerCase() === "reels fbe"));
+  setOptions(select, [["", "Choose a spreadsheet"], ...sourceList.map(source => [source.id, source.name])],
+    reset ? preset?.source_id || favorite?.id || sourceList[0]?.id : current);
+  updateQuickOutputHint();
+  if (reset || !quickSheets.length || current !== select.value) {
+    if (preset) {
+      $("quick-operation").value = preset.operation;
+      $("quick-size").value = preset.batch_size;
+      $("quick-concurrency").value = preset.concurrency;
+      $("quick-output").value = preset.output_dir;
+      $("quick-filename").value = preset.filename_template;
+    }
+    await chooseQuickSource(select.value, preset);
+  }
+}
+
+async function chooseQuickSource(id, preset = null, preferredSheet = null) {
+  const select = $("quick-source"), request = ++quickSourceRequest, path = workspacePath();
+  select.value = id;
+  quickSheets = [];
+  $("quick-sheet").replaceChildren();
+  drawQuickWorksheet();
+  if (!select.value) return;
+  const data = await api(path + "quick/source/" + select.value);
+  if (request !== quickSourceRequest || path !== workspacePath()) return;
+  quickSheets = data.worksheets;
+  const saved = preset?.source_id === Number(select.value) && quickSheets[preset.sheet] ? preset : null;
+  setOptions($("quick-sheet"), quickSheets.map((sheet, index) => [index, sheet.name]),
+    saved?.sheet ?? preferredSheet ?? data.recommended);
+  quickGoogle.useSource(sourceList.find(source => source.id === Number(select.value)));
+  drawQuickWorksheet(saved);
+}
+
+function drawQuickWorksheet(preset = null) {
+  const sheet = $("quick-sheet").value === "" ? null : quickSheets[Number($("quick-sheet").value)];
+  $("quick-header").value = preset?.header ?? sheet?.header ?? 0;
+  $("quick-first").value = preset?.start ?? sheet?.start ?? 1;
+  $("quick-sequence-start").value = preset?.sequence_start ?? "";
+  const hasFbe = quickSheets.some(item => item.fbe);
+  const incompatibleFbe = hasFbe && !sheet?.fbe_compatible;
+  $("quick-sheet-note").textContent = !sheet ? "Choose a data source."
+    : sheet.fbe_compatible ? "Reels FBE matches the expected topic, URL, sequence and prompt columns."
+    : sheet.fbe || hasFbe ? "FBE mappings are available only for a compatible Reels FBE worksheet. Review or assign columns for this worksheet."
+    : `${sheet.rows} physical rows. Review the suggested column assignments.`;
+  const generating = $("quick-operation").value === "queue_video";
+  $("quick-manual").querySelectorAll("[data-generate]").forEach(item => item.hidden = !generating);
+  $("quick-manual").querySelectorAll("[data-existing]").forEach(item => item.hidden = generating);
+  const roles = generating ? ["source_url", "prompt", "sequence", "label", "notebook_url"]
+    : ["notebook_url", "sequence", "label", "title"];
+  $("quick-mappings").replaceChildren(...roles.map(role => {
+    const label = node("label", role === "notebook_url" && generating ? "Existing notebook URL (optional)" : quickRoles[role]);
+    const select = node("select");
+    select.name = role;
+    setOptions(select, [["", "Unassigned"], ...(sheet?.columns || []).map(col => [col.letter, col.header ? col.letter + " · " + col.header : col.letter])],
+      preset ? preset.columns[role] : incompatibleFbe ? "" : sheet?.suggested[role]);
+    label.append(select);
+    return label;
+  }));
+  $("quick-preview").disabled = !sheet;
+  $("quick-concurrency").max = $("quick-size").value;
+  $("quick-target").value = preset?.sequences ? "sequences" : preset?.row_target && preset.row_target !== "*" ? "rows" : "all";
+  $("quick-target-value").value = preset?.sequences || (preset?.row_target !== "*" ? preset?.row_target : "") || "";
+  drawQuickTarget();
+  invalidateQuick();
+}
+
+function drawQuickTarget() {
+  const target = $("quick-target").value;
+  const required = target === "rows" || target === "sequences";
+  $("quick-target-label").hidden = !required;
+  $("quick-target-value").required = required;
+  $("record-scope").value = target;
+  $("record-scope-value").value = $("quick-target-value").value;
+  $("record-scope-label").hidden = !required;
+  $("quick-target-caption").textContent = target === "rows" ? "Physical rows, e.g. 2–11 or 2, 4, 9" : "Sequences, e.g. 02, 07, 10";
+}
+
+function readQuick() {
+  const target = $("quick-target").value, value = $("quick-target-value").value.trim();
+  return {
+    source_id: Number($("quick-source").value), sheet: Number($("quick-sheet").value), operation: $("quick-operation").value,
+    columns: Object.fromEntries([...$("quick-mappings").querySelectorAll("select")].filter(input => input.value).map(input => [input.name, input.value])),
+    row_target: target === "rows" ? value.replace(/[–—]/g, "-") : "*", sequences: target === "sequences" ? value : "",
+    sequence_start: $("quick-sequence-start").value === "" ? null : Number($("quick-sequence-start").value),
+    header: Number($("quick-header").value), start: Number($("quick-first").value),
+    batch_size: Number($("quick-size").value), concurrency: Number($("quick-concurrency").value),
+    output_dir: $("quick-output").value.trim(), filename_template: $("quick-filename").value.trim()
+  };
+}
+
+function clearManualRows() {
+  manualRows = [];
+  $("quick-manual").reset();
+  updateManualRows();
+}
+
+function updateManualRows() {
+  $("quick-manual-count").textContent = manualRows.length + " records added";
+  $("quick-manual-save").disabled = $("quick-manual-clear").disabled = !manualRows.length;
+}
+
+async function ingestQuickFile(file) {
+  const path = workspacePath();
+  const data = await uploadSource(file, path);
+  if (path !== workspacePath()) return;
+  await loadWorkspace();
+  if (path === workspacePath()) await chooseQuickSource(data.id);
+}
+
+$("quick-create").onclick = () => {
+  const form = $("quick-project-form");
+  form.hidden = !form.hidden;
+  if (!form.hidden) form.elements.name.focus();
+};
+$("quick-project-form").onsubmit = perform(async () => {
+  const result = await api("projects", "POST", Object.fromEntries(new FormData($("quick-project-form"))));
+  $("quick-project-form").reset();
+  await switchProject(result.id);
+});
+$("quick-upload-form").onsubmit = perform(async () => {
+  await ingestQuickFile($("quick-file").files[0]);
+  $("quick-file").value = "";
+});
+$("quick-manual").onsubmit = perform(() => {
+  const form = $("quick-manual"), values = new FormData(form);
+  if (manualRows.length >= 100) throw new Error("Save this group before adding more than 100 manual records.");
+  const required = $("quick-operation").value === "queue_video" ? ["Blog URL", "Generation prompt"] : ["Notebook URL"];
+  if (required.some(key => !values.get(key).trim())) throw new Error("Enter the URL and any required prompt for this operation.");
+  manualRows.push(quickManualFields.map(key => values.get(key)));
+  form.reset();
+  updateManualRows();
+});
+$("quick-manual-clear").onclick = clearManualRows;
+$("quick-manual-save").onclick = perform(async () => {
+  const csv = [quickManualFields, ...manualRows].map(values => values.map(value => '"' + value.replaceAll('"', '""') + '"').join(",")).join("\r\n");
+  await ingestQuickFile(new File([csv], "Manual video records.csv", {type: "text/csv"}));
+  clearManualRows();
+});
+$("quick-source").onchange = perform(() => chooseQuickSource($("quick-source").value));
+$("quick-sheet").onchange = () => drawQuickWorksheet();
+$("quick-operation").onchange = () => drawQuickWorksheet();
+$("quick-target").onchange = drawQuickTarget;
+$("quick-size").onchange = () => {
+  const concurrency = $("quick-concurrency"), size = Number($("quick-size").value);
+  concurrency.max = size;
+  if (Number(concurrency.value) > size) concurrency.value = size;
+};
+$("quick-config").oninput = event => {
+  if (event.target.id === "quick-target-value") drawQuickTarget();
+  invalidateQuick(false);
+};
+$("quick-approval").onchange = updateQuickStart;
+$("quick-builder").onclick = () => { draft(quickPlan.config); show("builder"); };
+$("quick-start").onclick = perform(async () => {
+  const path = workspacePath();
+  quickBusy = true;
+  updateQuickStart();
+  try {
+    const result = await api(path + "quick/" + quickPlan.id + "/run", "POST", {
+      rows: [...quickPicked].sort((a, b) => a - b), live_approval: $("quick-approval").checked,
+      notebook_profile: quickPlan.notebook_profile
+    });
+    if (path !== workspacePath()) return;
+    invalidateQuick();
+    await refresh();
+    for (const id of ["search", "workflow-filter", "status-filter", "first", "last"]) $(id).value = "";
+    renderJobs();
+    show("jobs");
+    $("notice").textContent = "Started batch " + result.batch_id + "."
+      + (result.groups.length > 1 ? " " + (result.groups.length - 1) + " more batches are pending in Jobs." : "");
+  } finally {
+    quickBusy = false;
+    updateQuickStart();
+  }
+});

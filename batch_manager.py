@@ -1,0 +1,275 @@
+import asyncio
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from download_manager import existing_result
+from job_store import DEFAULT_NOTEBOOK_PROFILE
+from output_paths import checked_output_file, project_output, workflow_video_path
+
+
+class JobBlocked(Exception):
+    pass
+
+
+class AccountBlocked(JobBlocked):
+    pass
+
+
+class BatchManager:
+    def __init__(self, store, session, *, live=True):
+        self.store = store
+        self.session = session
+        self.live = live
+        self.task = None
+        self.batch_id = None
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.submission_lock = asyncio.Lock()
+        self.last_action = 0.0
+        self.account_block = None
+        self.before_start = lambda: None
+
+    def ensure_idle(self):
+        if self.task and not self.task.done():
+            raise ValueError("Wait for the active browser batch to close.")
+
+    def start(self, project_id, ids, *, expected_profile=None):
+        self.ensure_idle()
+        self.before_start()
+        settings = self.store.settings()
+        profile = settings.get("notebook_profile", DEFAULT_NOTEBOOK_PROFILE)
+        if self.live and profile != DEFAULT_NOTEBOOK_PROFILE and expected_profile is None:
+            raise ValueError("Explicitly approve the selected Notebook profile for this live batch.")
+        if self.live and expected_profile is not None and expected_profile != profile:
+            raise ValueError("The Notebook profile changed. Review and approve the batch with the selected profile.")
+        project = self.store.project(project_id)
+        settings["batch_size"] = project["default_batch_size"] or settings["batch_size"]
+        if len(set(ids)) != len(ids) or not ids:
+            raise ValueError("Select distinct jobs.")
+        approved = self.store.rows(
+            f"""SELECT w.plan_id,e.snapshot FROM workflow_jobs w JOIN execution_plans e ON e.id=w.plan_id
+                JOIN jobs j ON j.id=w.job_id WHERE j.project_id=? AND w.job_id IN ({','.join('?' for _ in ids)})""",
+            (project_id, *ids),
+        )
+        if approved:
+            if len(approved) != len(ids) or len({item["plan_id"] for item in approved}) != 1:
+                raise ValueError("Select jobs from a single approved plan.")
+            snapshot = json.loads(approved[0]["snapshot"])
+            if self.live and snapshot.get("quick_group") and snapshot.get("notebook_profile") != profile:
+                raise ValueError("Select the Notebook profile approved for these records.")
+            if snapshot.get("quick_group") and all(record.get("source_hash") for record in snapshot["included"]):
+                from quick_video import record_hash, worksheet_revision
+
+                quick = snapshot["quick"]
+                with self.store.transaction() as db:
+                    _, sheet, edits, _ = worksheet_revision(db, project_id, quick["source_id"], quick["sheet"])
+                    ids_sql = ",".join("?" for _ in ids)
+                    pending_rows = {int(job["record_id"]) for job in db.execute(
+                        f"SELECT record_id FROM jobs WHERE batch_id IS NULL AND id IN ({ids_sql})", ids)}
+                local = {edit["physical_row"]: edit for edit in edits}
+                for record in snapshot["included"]:
+                    row = record["row"]
+                    if row in pending_rows and (row > len(sheet["rows"]) or
+                            record_hash([sheet["rows"][row - 1], local.get(row)]) != record["source_hash"]):
+                        raise ValueError("An approved source row changed. Review the saved job inputs before starting it.")
+            settings.update({key: snapshot["config"][key] for key in ("batch_size", "concurrency")})
+            settings["output_dir"] = snapshot["default_output_setting"]
+            settings["filename_template"] = snapshot["config"].get("filename_template", "")
+            project.update(prefix=snapshot["project_prefix"], output_dir=snapshot["output_setting"])
+        batch = self.store.begin_batch(project_id, ids, settings["batch_size"],
+                                       notebook_profile=profile if self.live else None)
+        self.batch_id = batch
+        self.account_block = None
+        self.last_action = 0.0
+        self.gate.set()
+        self.task = asyncio.create_task(self.run(batch, project, ids, settings))
+        return batch
+
+    def control(self, action):
+        if not self.task or self.task.done():
+            raise ValueError("No active batch.")
+        if action == "pause":
+            self.gate.clear()
+            self.store.batch_status(self.batch_id, "paused")
+        elif action == "resume":
+            self.store.batch_status(self.batch_id, "running")
+            self.gate.set()
+        elif action == "cancel":
+            self.task.cancel()
+            self.store.batch_status(self.batch_id, "cancelled")
+            self._unfinished(self.batch_id, "cancelled", "Cancelled by operator.")
+        else:
+            raise ValueError("Unknown batch action.")
+
+    def _unfinished(self, batch, status, detail):
+        for job in self.store.rows("SELECT id,status FROM jobs WHERE batch_id=?", (batch,)):
+            if job["status"] not in {"completed", "blocked", "cancelled", "failed"}:
+                self.store.transition(job["id"], status, error=detail)
+
+    async def mutate(self, settings, action):
+        async with self.submission_lock:
+            await self.gate.wait()
+            wait = self.last_action + settings["pacing_seconds"] - asyncio.get_running_loop().time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            await self.gate.wait()
+            if self.account_block:
+                raise JobBlocked(self.account_block)
+            try:
+                return await action()
+            except AccountBlocked as error:
+                self.account_block = str(error)
+                raise
+            finally:
+                self.last_action = asyncio.get_running_loop().time()
+
+    async def run(self, batch, project, ids, settings):
+        limit = asyncio.Semaphore(min(settings["concurrency"], settings["batch_size"]))
+        try:
+            async with self.session(settings) as browser:
+                async def run_one(job_id):
+                    async with limit:
+                        await self.gate.wait()
+                        try:
+                            if self.account_block:
+                                raise JobBlocked(self.account_block)
+                            async with browser.job_page() as page:
+                                await self.process(job_id, project, page, settings)
+                        except AccountBlocked as error:
+                            self.account_block = str(error)
+                            self.store.transition(job_id, "blocked", error=str(error))
+                        except JobBlocked as error:
+                            self.store.transition(job_id, "blocked", error=str(error))
+                        except Exception as error:
+                            self.store.transition(job_id, "failed", error=f"Operation failed ({type(error).__name__}).")
+
+                async with asyncio.TaskGroup() as group:
+                    for job_id in ids:
+                        group.create_task(run_one(job_id))
+            self.store.batch_status(batch, "finished")
+        except asyncio.CancelledError:
+            self._unfinished(batch, "cancelled", "Cancelled by operator.")
+            self.store.batch_status(batch, "cancelled")
+            raise
+        except Exception as error:
+            detail = str(error) if isinstance(error, JobBlocked) else f"Browser session failed ({type(error).__name__})."
+            self._unfinished(batch, "blocked", detail)
+            self.store.batch_status(batch, "blocked")
+
+    async def process(self, job_id, project, page, settings):
+        job = self.store.job(job_id)
+        stage = job["checkpoint"]
+
+        def save(status, checkpoint=None, **fields):
+            self.store.transition(job_id, status, checkpoint=checkpoint, **fields)
+
+        save("validating", attempts=job["attempts"] + 1)
+        notebook = job["notebook_url"]
+        workflow_jobs = self.store.rows("SELECT action,record FROM workflow_jobs WHERE job_id=?", (job_id,))
+        if notebook:
+            save("opening_notebook")
+        if workflow_jobs and workflow_jobs[0]["action"] == "queue_download":
+            expected = json.loads(workflow_jobs[0]["record"])["inputs"].get("title")
+            await (page.open if self.live else getattr(page, "open_existing", page.open))(notebook)
+            options = {"existing_only": True, "expected_title": expected} if self.live else {}
+            title = await page.wait_video(lambda: None, self.gate, **options)
+            if not title or (expected and title != expected):
+                raise JobBlocked("The intended completed artifact could not be uniquely verified.")
+            await self.save_video(job, project, page, settings, title, save)
+            return
+        if notebook:
+            open_notebook = page.open
+            if stage == "pending" and not self.live:
+                open_notebook = getattr(page, "open_existing", open_notebook)
+            await open_notebook(notebook)
+            if stage == "pending":
+                if not await page.verify_source(job["blog_url"]):
+                    raise JobBlocked("The supplied notebook does not show the exact source. Verify it manually before generation.")
+                save("source_verified", "source_verified")
+                stage = "source_verified"
+        elif stage != "pending":
+            raise JobBlocked("Notebook creation outcome is uncertain. Reconcile manually before retrying.")
+        else:
+            async def create():
+                save("opening_notebook")
+                await page.prepare_create()
+                await page.check_account(creating=True)
+                save("validating", "notebook_intent")
+                url = await page.create()
+                save("notebook_created", "notebook_created", notebook_url=url)
+                return url
+
+            notebook = await self.mutate(settings, create)
+            stage = "notebook_created"
+
+        if stage == "notebook_created":
+            async def source():
+                await page.check_account()
+                await page.prepare_source(job["blog_url"])
+                save("source_importing", "source_intent")
+                await page.submit_source()
+
+            await self.mutate(settings, source)
+            stage = "source_intent"
+        if stage == "source_intent":
+            if not await page.verify_source(job["blog_url"]):
+                raise JobBlocked("Source outcome is uncertain. Verify the imported URL in the existing notebook.")
+            save("source_verified", "source_verified")
+            stage = "source_verified"
+
+        if stage == "source_verified":
+            async def generate():
+                await page.check_account(generating=True)
+                if await page.has_video():
+                    raise JobBlocked("Existing video found before submission. Reconcile this notebook manually.")
+                await page.rename(f"{job['sequence']}-{project['prefix']}")
+                await page.prepare_short(job["prompt"])
+                await page.check_account(generating=True)
+                save("generation_submitted", "generation_intent", video_status="submission_unconfirmed")
+                await page.submit_generation()
+                save("generation_submitted", "generation_submitted", video_status="submitted")
+
+            await self.mutate(settings, generate)
+
+        await self.gate.wait()
+        if stage in {"video_ready", "downloading", "downloaded"}:
+            title = job["video_title"]
+        else:
+            observed_generating = False
+
+            def generating():
+                nonlocal observed_generating
+                if not observed_generating:
+                    save("generating", video_status="generating")
+                    observed_generating = True
+
+            title = await page.wait_video(generating, self.gate)
+        if not title:
+            raise JobBlocked("No uniquely identified video is ready. Existing submission will not be repeated.")
+        await self.save_video(job, project, page, settings, title, save)
+
+    async def save_video(self, job, project, page, settings, title, save):
+        if job["video_title"] and job["video_title"] != title:
+            raise JobBlocked("The verified artifact title differs from the saved title.")
+        save("video_ready", "video_ready", video_title=title, video_status="ready")
+        await self.gate.wait()
+        if job["output_path"]:
+            target = checked_output_file(Path(job["output_path"]), live=self.live)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists() and job["checkpoint"] == "downloading":
+                raise JobBlocked("The previous transfer outcome is uncertain. Inspect the output before retrying.")
+        else:
+            directory = project_output(project, settings, live=self.live, create=True)
+            target = workflow_video_path(job["sequence"], title, project["prefix"], directory,
+                                         settings.get("filename_template", ""))
+            if target.exists() or target.is_symlink():
+                raise JobBlocked("The output filename already exists. Choose another output directory or template.")
+        save("downloading", "downloading", download_status="downloading", output_path=str(target))
+        await page.download(title, target)
+        save("validating_video", download_status="validating")
+        if existing_result(target) != "video_already_present":
+            raise JobBlocked("The saved file could not be validated as an MP4.")
+        save("downloaded", "downloaded", output_path=str(target), file_size=target.stat().st_size,
+             downloaded_at=datetime.now(timezone.utc).isoformat(), download_status="validated")
+        save("completed", "downloaded")

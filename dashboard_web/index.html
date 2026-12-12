@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+ <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+ <title>ContentFlow</title><link rel="stylesheet" href="/assets/app.css"><script defer src="/assets/app.js"></script><script defer src="/assets/workspace.js"></script><script defer src="/assets/quick.js"></script><script defer src="/assets/connections.js"></script>
+ <script defer src="/assets/records.js"></script>
+</head>
+<body>
+ <template id="google-panel-template">
+   <div class="google-panel"><h3>Google Sheets</h3>
+    <p data-google="status" role="status">Checking Google connection…</p>
+    <div class="toolbar">
+     <button data-google="connect" type="button">Continue with Google</button>
+     <button data-google="switch" type="button" hidden>Switch Sheets account</button>
+     <button data-google="test" type="button" disabled>Test Sheets connection</button>
+     <button data-google="disconnect" type="button" disabled>Disconnect Sheets</button>
+     <button data-google="cancel" type="button" hidden>Cancel Google sign-in</button>
+    </div>
+    <div data-google="live-help" hidden tabindex="-1">
+     <p>To connect to Google Sheets, stop ContentFlow with Ctrl+C and run these commands in native Windows PowerShell.</p>
+     <pre>Set-Location 'C:\AI-Development\ContentFlow'
+.\.venv\Scripts\python.exe .\dashboard.py --live --open</pre>
+     <p>Then return to Quick Start and select Continue with Google.</p>
+    </div>
+    <p data-google="account-help"></p>
+    <details data-google="setup" hidden><summary>Advanced Settings · First-time OAuth setup</summary>
+     <ol>
+      <li>Choose a Google Cloud project you control and <a href="https://console.cloud.google.com/apis/library/sheets.googleapis.com" target="_blank" rel="noopener noreferrer">enable the Google Sheets API</a>.</li>
+      <li>Set up the consent screen in <a href="https://console.cloud.google.com/auth/branding" target="_blank" rel="noopener noreferrer">Branding</a> and <a href="https://console.cloud.google.com/auth/audience" target="_blank" rel="noopener noreferrer">Audience</a>. For an external app in Testing, add your Google account as a test user. If Workspace policy blocks consent, ask your administrator to review access.</li>
+      <li>In <a href="https://console.cloud.google.com/auth/scopes" target="_blank" rel="noopener noreferrer">Data Access</a>, configure the Sheets read-only scope <code>https://www.googleapis.com/auth/spreadsheets.readonly</code>.</li>
+      <li>In <a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noopener noreferrer">Clients</a>, create a <strong>Desktop app</strong> OAuth client, then download its JSON and select it below.</li>
+     </ol>
+     <div class="toolbar"><label>Desktop client JSON<input data-google="client-file" type="file" accept=".json,application/json"></label>
+      <button data-google="client-save" type="button" disabled>Save OAuth client</button></div>
+     <p data-google="setup-help"></p>
+     <label class="check-label"><input data-google="identify" type="checkbox"> Show account email after sign-in (asks for email permission)</label>
+     <p><a href="https://developers.google.com/workspace/sheets/api/quickstart/python" target="_blank" rel="noopener noreferrer">Google Sheets setup guide</a></p>
+    </details>
+    <form data-google="sheet-form" class="toolbar">
+     <label class="sheet-url">Spreadsheet URL<input data-google="url" type="url" required></label>
+     <label>Access mode<input value="Read only" readonly></label>
+     <button data-google="discover" disabled>Validate and discover worksheets</button>
+    </form>
+    <fieldset data-google="tabs" disabled><legend>Worksheets</legend><div data-google="tabs-list"></div></fieldset>
+    <div class="toolbar">
+     <button data-google="preview" type="button" disabled>Preview data</button>
+     <button data-google="import" type="button" disabled>Save &amp; Import</button>
+     <button data-google="refresh" type="button" disabled>Refresh data</button>
+     <button data-google="explore" type="button" disabled>Open in Data Explorer</button>
+     <button data-google="builder" type="button" disabled>Open in Workflow Builder</button>
+    </div>
+    <p data-google="sheet-help"></p>
+    <p data-google="sheet-status" role="status"></p><div data-google="preview-data"></div>
+   </div>
+ </template>
+ <aside><div class="brand"><h1>ContentFlow</h1><button type="button" id="menu-toggle" aria-controls="dashboard-nav" aria-expanded="false"><span aria-hidden="true">☰</span> Menu</button></div>
+ <p id="mode"></p><nav id="dashboard-nav" aria-label="Dashboard">
+  <button data-view="quick" aria-current="true">Quick Start</button><button data-view="projects">Projects</button>
+  <button data-view="jobs">Jobs</button><button data-view="downloads">Downloads</button>
+  <details><summary>Advanced Tools</summary><div class="advanced-nav"><button data-view="sources">Data Sources</button><button data-view="explorer">Data Explorer</button>
+  <button data-view="builder">Workflow Builder</button><button data-view="assistant">AI Assistant</button>
+  <button data-view="overview">Overview</button></div></details>
+  <details><summary>System</summary><div class="advanced-nav"><button data-view="settings">Settings</button><button data-view="logs">Logs</button></div></details>
+ </nav></aside>
+ <main>
+  <header><label id="project-label">Project <select id="project"></select></label><span id="batch"></span></header>
+  <p id="notice" role="status"></p><p id="breadcrumb" aria-label="Breadcrumb"></p>
+  <section id="quick"><h2>Video Automation</h2>
+   <fieldset><legend>1. Select project</legend><div class="toolbar" id="quick-project-slot">
+    <button type="button" id="quick-create">New project</button></div>
+    <form id="quick-project-form" class="toolbar" hidden>
+     <label>Project name<input name="name" required maxlength="128"></label>
+     <label>Prefix<input name="prefix" required pattern="[A-Z0-9]{1,12}" title="1 to 12 uppercase letters or digits"></label>
+     <button>Create project</button></form></fieldset>
+    <fieldset><legend>2. Connect Google services</legend><details><summary>Google Connections</summary>
+     <div id="quick-google"></div>
+     <div class="google-panel">
+      <h3>Gemini Notebook</h3>
+      <p id="notebook-status" role="status">Checking Notebook profile…</p>
+      <div class="toolbar">
+       <label>Notebook browser profile<select id="notebook-profile" disabled></select></label>
+       <button id="notebook-test" type="button" disabled>Test Notebook connection</button>
+       <button id="notebook-open" type="button" disabled>Open Notebook browser</button>
+       <button id="notebook-close" type="button" hidden>Close Notebook browser</button>
+      </div>
+      <p id="notebook-help">Choose a dedicated profile for the same Google account or a separately authorized video account. Use the Notebook browser to sign in or out manually.</p>
+      <details><summary>Manage Notebook profiles</summary>
+       <form id="notebook-add" class="toolbar"><label>New profile label<input name="name" required maxlength="60"></label>
+        <button id="notebook-add-button" disabled>Add profile</button></form>
+       <form id="notebook-rename" class="toolbar"><label>Rename selected profile<input name="name" required maxlength="60"></label>
+        <button id="notebook-rename-button" disabled>Save label</button></form>
+      </details>
+     </div>
+    </details></fieldset>
+   <fieldset><legend>3. Choose data source</legend>
+    <label>Saved spreadsheet or manual input<select id="quick-source"></select></label>
+    <details><summary>Upload a spreadsheet</summary><form id="quick-upload-form" class="toolbar">
+     <label>CSV, XLSX or TSV<input id="quick-file" type="file" accept=".csv,.xlsx,.tsv" required></label>
+     <button>Upload and select</button></form></details>
+    <details><summary>Enter records manually</summary><form id="quick-manual">
+     <div class="grid"><label>Sequence<input name="Sequence" inputmode="numeric" pattern="[0-9]{1,9}"></label>
+     <label>Topic<input name="Topic"></label>
+     <label data-generate>Blog URL<input name="Blog URL" type="url"></label>
+     <label>Notebook URL<input name="Notebook URL" type="url"></label>
+     <label data-existing>Expected artifact title<input name="Artifact title"></label>
+     <label data-generate>Generation prompt<textarea name="Generation prompt"></textarea></label></div>
+     <div class="toolbar"><button>Add record</button><button type="button" id="quick-manual-save" disabled>Use manual records</button>
+     <button type="button" id="quick-manual-clear" disabled>Clear manual records</button><span id="quick-manual-count"></span></div>
+    </form></details>
+   </fieldset>
+   <form id="quick-config">
+    <fieldset><legend>4. Select worksheet and records</legend>
+     <div class="grid"><label>Worksheet<select id="quick-sheet" required></select></label>
+     <label>Target<select id="quick-target"><option value="all">All worksheet records</option><option value="eligible">All eligible unprocessed records</option>
+      <option value="rows">Specific rows or row ranges</option><option value="sequences">Specific sequence numbers</option>
+      <option value="selected">Select records in preview</option></select></label>
+     <label id="quick-target-label" hidden><span id="quick-target-caption"></span><input id="quick-target-value"></label></div>
+     <p id="quick-sheet-note" role="status"></p>
+     <details><summary>Header and first data row</summary><div class="grid">
+      <label>Header row (0 for none)<input id="quick-header" type="number" min="0" required></label>
+      <label>First data row<input id="quick-first" type="number" min="1" required></label></div></details>
+    </fieldset>
+    <fieldset><legend>5. Configure input columns</legend>
+     <div class="grid" id="quick-mappings"></div>
+     <label>Generated numbering start (optional)<input id="quick-sequence-start" type="number" min="0" max="99999999"></label>
+     <p>Leave Sequence unassigned to use generated numbering. Use a stable selection when assigning numbers.</p>
+    </fieldset>
+    <fieldset><legend>6. Configure video and batch settings</legend>
+     <p id="quick-format"></p><div class="grid">
+      <label>Operation<select id="quick-operation"><option value="queue_video">Generate and download new videos</option>
+       <option value="queue_download">Download existing completed videos only</option></select></label>
+      <label>Batch size<select id="quick-size"><option>1</option><option>3</option><option>5</option><option>10</option></select></label>
+      <label>Concurrent jobs<input id="quick-concurrency" type="number" min="1" max="10" value="1" required></label>
+      <label>Output directory<input id="quick-output"></label>
+      <label>Filename template<input id="quick-filename" placeholder="{sequence}-{prefix}-{title}.mp4"></label>
+     </div><p>Completed videos download automatically. Already registered sequences and notebooks are skipped. Leave the optional notebook column unassigned to create new notebooks for unregistered records.</p>
+    </fieldset>
+   </form>
+    <fieldset><legend>7. Preview and manage records</legend>
+     <div class="grid">
+      <label>Record scope<select id="record-scope"><option value="all">All worksheet records</option><option value="eligible">Eligible unprocessed records</option>
+       <option value="rows">Specific rows or ranges</option><option value="sequences">Specific sequence numbers</option><option value="selected">Select records in preview</option></select></label>
+      <label id="record-scope-label" hidden><span id="record-scope-caption"></span><input id="record-scope-value" maxlength="2000"></label>
+     </div>
+     <button class="primary" id="quick-preview" type="submit" form="quick-config">Preview records</button><p id="quick-summary" role="status"></p>
+     <div id="quick-results" hidden>
+      <div class="toolbar record-filters">
+       <label>Search records<input type="search" id="record-search" maxlength="200" placeholder="Topic, sequence or source"></label>
+       <label>Status<select id="record-status"><option value="">All statuses</option><option value="eligible">Eligible</option><option value="invalid">Invalid</option><option value="registered">Registered</option><option value="blocked">Blocked</option><option value="completed">Completed</option></select></label>
+       <label>Rows per page<select id="record-size"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
+       <button type="button" id="record-refresh">Refresh records</button><button type="button" id="record-source-refresh" hidden>Refresh from Google Sheets</button>
+      </div>
+      <div class="toolbar">
+       <button type="button" id="record-pick-page">Select eligible on this page</button>
+       <button type="button" id="record-pick-all">Select all eligible in scope</button>
+       <button type="button" id="record-clear">Clear selection</button>
+      </div>
+      <p id="record-feedback" role="status"></p>
+      <div class="table-wrap sheet-wrap desktop-records" tabindex="0" aria-label="Record table"><table><thead><tr><th>Run</th><th>Row</th><th>Sequence</th><th>Topic</th><th>Source URL</th>
+       <th>Prompt</th><th>Notebook</th><th>Planned action</th><th>Job status</th><th>Validation</th><th>Expected filename</th><th>Actions</th></tr></thead><tbody id="quick-rows"></tbody></table></div>
+      <div id="record-cards" class="mobile-records"></div>
+      <div class="toolbar pagination" aria-label="Record pages"><button type="button" id="quick-prev">Previous</button>
+       <label>Page<input type="number" id="record-page" min="1" value="1"></label><span id="record-page-total"></span>
+       <button type="button" id="quick-next">Next</button></div>
+      <button type="button" id="quick-builder">Open in Workflow Builder</button>
+      <details><summary>Advanced Details</summary><pre id="quick-details"></pre></details>
+     </div>
+    </fieldset>
+   <fieldset><legend>8. Review and approve execution</legend>
+    <p id="quick-policy"></p>
+    <p id="record-execution" role="status"></p><details id="record-groups" hidden><summary>Planned batches</summary><ol id="record-group-list"></ol></details>
+    <p id="record-start-help"></p>
+    <label class="check-label" id="quick-approval-label" hidden><input type="checkbox" id="quick-approval"> I approve live execution for the checked records and authorize their data for the selected Notebook account.</label>
+    <button id="quick-start" class="primary" disabled aria-describedby="record-start-help">Start Batch</button>
+   </fieldset>
+   <dialog id="record-dialog" aria-labelledby="record-dialog-title"><h3 id="record-dialog-title">Record details</h3><div id="record-dialog-content"></div>
+    <form method="dialog"><button>Close</button></form></dialog>
+  </section>
+  <section id="overview" hidden><h2>Overview</h2><div id="counts" class="cards"></div>
+   <div class="toolbar"><button data-view="sources">Add data source</button><button id="quick-upload">Upload spreadsheet</button>
+   <button data-view="builder">Create workflow</button><button data-view="jobs">Open Jobs</button>
+   <button data-view="downloads">View Downloads</button></div><h3>Current batch</h3><p id="progress"></p><h3>Recent activity</h3><ul id="recent"></ul></section>
+  <section id="projects" hidden><h2>Projects</h2>
+   <button id="new-project">New project</button>
+   <form id="project-form" class="grid">
+    <label>Name<input name="name" required></label><label>Prefix<input name="prefix" required pattern="[A-Z0-9]{1,12}"></label>
+    <label>Output directory<input name="output_dir" placeholder="Derived from project prefix"></label>
+    <label>Default workflow<select name="default_workflow"><option value="">No default workflow</option></select></label>
+    <label>Default batch size<select name="default_batch_size"><option value="">Use system default</option><option>1</option><option>3</option><option>5</option><option>10</option></select></label>
+    <details class="wide"><summary>Advanced / legacy Jobs import</summary><div class="grid">
+    <label>Legacy spreadsheet URL<input name="spreadsheet" type="url"></label><label>Legacy worksheet<input name="worksheet"></label>
+    <label>Blog keyword column<input name="blog_keyword" required></label><label>Blog URL column<input name="blog_url" required></label>
+    <label>Sequence column<input name="sequence" required></label><label>Prompt column<input name="prompt" required></label>
+    </div></details><button>Save project</button>
+   </form>
+   <div id="project-google"></div>
+  </section>
+  <section id="sources" hidden><h2>Data Sources</h2>
+   <form id="upload-form" class="toolbar"><label>Spreadsheet files<input id="upload-files" type="file" multiple accept=".csv,.tsv,.xlsx" required></label>
+    <button>Upload files</button></form>
+   <p id="drop-files">Drop CSV, TSV or XLSX files here. Up to 5 MB per file.</p><ul id="upload-results"></ul>
+   <div class="table-wrap source-table"><table><thead><tr><th>Source</th><th>Type and status</th><th>Worksheets</th><th>Actions</th></tr></thead><tbody id="source-rows"></tbody></table></div>
+   <div id="source-google"></div>
+  </section>
+  <section id="explorer" hidden><h2>Data Explorer</h2>
+   <div class="toolbar"><label>Data source<select id="explore-source"></select></label><label>Worksheet<select id="explore-sheet"></select></label>
+    <label>Header row (0 for none)<input type="number" id="explore-header" min="0"></label>
+    <label>First data row<input id="explore-start" type="number" min="1"></label>
+    <label>Search worksheet<input type="search" id="explore-search"></label></div>
+   <form id="explore-form" class="toolbar"><label>Ranges<input id="explore-target" value="*" placeholder="A1:G100, J2, Rows 10?30"></label>
+    <button>Apply selection</button><button type="button" id="clear-target">Clear selection</button>
+    <button type="button" id="select-filtered">Select all search matches</button>
+    <button type="button" id="to-builder">Use in Workflow Builder</button></form>
+   <p id="explore-status" role="status"></p><details><summary>Column profiles</summary><pre id="column-profile"></pre></details>
+   <div class="table-wrap sheet-wrap" tabindex="0" aria-label="Worksheet cells"><table id="worksheet-table"><thead id="sheet-header"></thead><tbody id="sheet-rows"></tbody></table></div>
+   <div class="toolbar"><button id="sheet-prev">Previous page</button><button id="sheet-next">Next page</button></div>
+  </section>
+  <section id="builder" hidden><h2>Workflow Builder</h2>
+   <div class="toolbar"><label>Saved workflow<select id="saved-workflows"></select></label><button id="load-workflow">Open</button>
+    <button id="new-workflow">New</button><button id="duplicate-workflow">Duplicate as draft</button>
+    <label>Starter template<select id="starter-template"></select></label><button id="apply-template">Use template</button></div>
+   <form id="workflow-form">
+    <div class="grid"><label>Name<input name="name" required maxlength="100"></label><label>Description<input name="description" maxlength="4000"></label>
+    <label>Data source<select id="workflow-source" name="source_id" required></select></label>
+    <label>Worksheet<select id="workflow-sheet" name="sheet"></select></label>
+    <label>Header row (0 for none)<input name="header" type="number" min="0" required></label>
+    <label>First data row<input name="start" type="number" min="1" required></label>
+    <label>Output directory<input name="output_dir" placeholder="Project default"></label>
+    <label>Filename template<input name="filename_template" placeholder="{sequence}-{prefix}-{title}.mp4"></label>
+    <label>Target ranges<input name="target" value="*"></label>
+    <label>Batch size<select name="batch_size"><option>1</option><option>3</option><option>5</option><option>10</option></select></label>
+    <label>Concurrency<input name="concurrency" type="number" min="1" max="10" value="1" required></label></div>
+    <h3>Custom fields</h3><p>For templates, use {field_id} for an earlier field. For combined fields, enter earlier IDs separated by spaces.</p>
+    <div id="custom-fields"></div><button type="button" id="add-field">Add field</button>
+    <h3>Conditions</h3><label class="compact">Match<select name="group"><option value="AND">All conditions</option><option value="OR">Any condition</option></select></label>
+    <div id="conditions"></div><button type="button" id="add-condition">Add condition</button>
+    <h3>Ordered actions</h3><div id="workflow-actions"></div><button type="button" id="add-action">Add action</button>
+    <div class="grid" id="bindings"></div>
+    <label>Workflow instructions<textarea name="instructions" maxlength="4000"></textarea></label>
+    <div class="toolbar"><button type="button" id="save-workflow">Save version</button><button>Preview and validate</button>
+     <button type="button" id="export-workflow">Export JSON</button><label>Import workflow JSON<input id="import-workflow" type="file" accept=".json"></label></div>
+   </form>
+   <div id="plan-preview" hidden><h3>Execution preview</h3><p id="plan-summary"></p>
+    <pre id="plan-settings"></pre><div class="table-wrap sheet-wrap"><table><thead><tr><th>Row</th><th>Resolved action inputs</th><th>Fields</th><th>Findings</th></tr></thead><tbody id="plan-rows"></tbody></table></div>
+    <div class="toolbar"><button id="plan-prev">Previous records</button><button id="plan-next">Next records</button>
+     <button id="approve-plan">Approve local plan</button><a id="export-plan" hidden>Export approved report</a></div>
+   </div>
+  </section>
+  <section id="assistant" hidden><h2>AI Assistant</h2><p>Rule-based configuration suggestions run locally. Review the draft before approving any plan.</p>
+   <form id="assistant-form"><label>Instructions<textarea id="assistant-text" maxlength="4000" required></textarea></label>
+    <div class="toolbar"><button>Suggest configuration</button><button type="button" id="use-suggestions" disabled>Apply to draft</button></div></form>
+   <pre id="assistant-result"></pre>
+  </section>
+  <section id="jobs" hidden><h2>Jobs</h2>
+   <details><summary>Import records</summary>
+    <form id="import-form" class="grid">
+     <label>Source<select id="source"><option value="csv">CSV</option><option value="sheets">Google Sheets</option></select></label>
+     <label>CSV file<input id="csv" type="file" accept=".csv,text/csv"></label>
+     <label><input id="header-row" type="checkbox" checked> First row contains headings</label>
+     <button>Preview import</button>
+    </form>
+    <p id="preview-summary"></p><ul id="preview-errors"></ul><div id="preview-rows"></div>
+    <button id="import-selected" disabled>Import checked records</button>
+   </details>
+   <div class="toolbar">
+    <label>Search <input type="search" id="search"></label>
+    <label>Workflow<select id="workflow-filter"><option value="">All workflows</option></select></label><label>Status <select id="status-filter"><option value="">All statuses</option></select></label>
+    <label>From <input type="number" id="first" min="0"></label><label>To <input type="number" id="last" min="0"></label>
+    <button id="select-pending">Select visible pending</button><button id="select-range">Select visible eligible</button>
+    <button id="clear-selection">Clear selection</button>
+   </div>
+   <div class="toolbar"><button id="start">Start selected batch</button><button data-batch="pause">Pause</button>
+    <button data-batch="resume">Resume</button><button class="danger" data-batch="cancel">Cancel safely</button>
+    <span id="selection"></span></div>
+   <div class="cards" id="job-summary" aria-label="Job status totals"></div><p id="jobs-progress" role="status"></p>
+   <p>Pause holds new work and pauses monitoring at checkpoints. Submitted videos can continue on Google. Restart an eligible job to resume from its saved checkpoint.</p>
+   <div class="table-wrap desktop-records"><table><thead><tr><th>Select</th><th>Sequence</th><th>Topic</th><th>Source URL</th><th>Details</th><th>Notebook</th><th>Job status</th><th>Source status</th><th>Generation</th><th>Download</th><th>Output filename</th><th>Error</th></tr></thead><tbody id="job-rows"></tbody></table></div><div id="job-cards" class="mobile-records"></div>
+  </section>
+  <section id="downloads" hidden><h2>Downloads</h2>
+   <button id="open-output">Open folder on Windows host</button><p id="download-note"></p>
+   <div class="table-wrap desktop-records"><table><thead><tr><th>Sequence</th><th>Video title</th><th>Filename</th><th>Size (bytes)</th><th>Downloaded</th><th>Validation</th><th>Job</th></tr></thead><tbody id="download-rows"></tbody></table></div><div id="download-cards" class="mobile-records"></div>
+   <dialog id="video-dialog" aria-labelledby="video-dialog-title"><h3 id="video-dialog-title">Video preview</h3>
+    <video id="video-preview" controls playsinline preload="metadata"></video><form method="dialog"><button>Close preview</button></form></dialog>
+  </section>
+  <section id="settings" hidden><h2>Settings</h2>
+   <form class="grid" id="settings-form">
+    <label>Batch size<select name="batch_size"><option>1</option><option>3</option><option>5</option><option>10</option></select></label>
+    <label>Concurrent jobs<input name="concurrency" type="number" min="1" max="10" required></label>
+    <label>Submission pacing (seconds)<input name="pacing_seconds" type="number" min="0" max="120" step=".1" required></label>
+    <label>Sign-in wait (seconds)<input name="sign_in_seconds" type="number" min="1" max="900" required></label>
+    <label>Navigation timeout (ms)<input name="navigation_ms" type="number" min="1000" max="120000" required></label>
+    <label>Generation timeout (seconds)<input name="generation_seconds" type="number" min="1" max="14400" required></label>
+    <label>Default output directory<input name="output_dir" required></label>
+    <label>Log verbosity<select name="log_level"><option>INFO</option><option>WARNING</option><option>ERROR</option></select></label>
+    <label>Browser<input name="browser_channel" readonly></label><label>Video format<input name="video_format" readonly></label>
+    <button>Save settings</button>
+   </form><p>Spreadsheet selection and column mapping are configured per project.</p>
+  </section>
+  <section id="logs" hidden><h2>Logs</h2>
+   <div class="toolbar"><label>Batch ID<input type="number" id="log-batch" min="1"></label>
+   <label>Job ID<input type="number" id="log-job" min="1"></label></div><ul id="events"></ul></section>
+ </main>
+</body>
+</html>
