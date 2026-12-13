@@ -207,7 +207,9 @@ def test_secure_chrome_dashboard_workflow(tmp_path, monkeypatch):
     from playwright.sync_api import sync_playwright, expect
 
     monkeypatch.setattr(config, "ROOT", tmp_path)
-    with local_server(create_app(tmp_path / "data/test.db")) as url, sync_playwright() as playwright:
+    app = create_app(tmp_path / "data/test.db")
+    with local_server(app) as url, sync_playwright() as playwright:
+        app.state.store.save_settings({"pacing_seconds": 0})
         browser = playwright.chromium.launch_persistent_context(tmp_path / "chrome", channel="chrome",
                                                                chromium_sandbox=True, timeout=12000,
                                                                args=["--disable-gpu", "--disable-software-rasterizer"],
@@ -221,11 +223,30 @@ def test_secure_chrome_dashboard_workflow(tmp_path, monkeypatch):
             page.goto(url)
             screenshots = os.environ.get("CONTENTFLOW_SCREENSHOTS")
 
-            def capture(name):
+            def assert_no_overflow():
+                overflowing = page.evaluate("""() => {
+                    if (document.documentElement.scrollWidth <= innerWidth) return [];
+                    return [...document.querySelectorAll('body *')].flatMap(element => {
+                        if (!element.getClientRects().length) return [];
+                        const edge = Math.ceil(element.getBoundingClientRect().right);
+                        const overflow = element.scrollWidth - element.clientWidth;
+                        return edge > innerWidth || overflow > 1
+                            ? [[element.tagName, element.id, edge, overflow]] : [];
+                    }).slice(0, 12);
+                }""")
+                assert not overflowing, (page.viewport_size, overflowing)
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+            def capture(name, selector=None):
                 if screenshots:
                     destination = Path(screenshots)
                     destination.mkdir(parents=True, exist_ok=True)
-                    page.screenshot(path=destination / (name + ".png"), full_page=True)
+                    path = destination / (name + ".png")
+                    if selector:
+                        page.locator(selector).screenshot(path=path, style="aside { position: static !important; }")
+                    else:
+                        page.evaluate("window.scrollTo(0, 0)")
+                        page.screenshot(path=path, full_page=True)
 
             expect(page.get_by_role("heading", name="Video Automation")).to_be_visible()
             page.set_viewport_size({"width": 1440, "height": 900})
@@ -243,15 +264,19 @@ def test_secure_chrome_dashboard_workflow(tmp_path, monkeypatch):
             page.get_by_role("button", name="Upload and select").click()
             expect(page.locator("#quick-sheet")).to_have_value("0")
             page.locator("#quick-mappings select[name=source_url]").select_option("B")
+            page.locator("#record-scope").select_option("rows")
+            expect(page.locator("#record-scope-value")).to_have_accessible_name("Physical rows, e.g. 2–11 or 2, 4, 9")
+            page.locator("#record-scope-value").fill("2–3")
+            expect(page.locator("#quick-target-value")).to_have_value("2–3")
             page.get_by_role("button", name="Preview records").click()
             expect(page.locator("#quick-rows")).to_contain_text("27")
             page.get_by_text("Show prompt", exact=True).first.click()
             expect(page.locator("#quick-rows")).to_contain_text("Line two")
             page.get_by_role("checkbox", name="Select physical row 2").check()
-            capture("desktop-record-manager")
+            capture("desktop-record-manager", "#record-manager")
             for width in (320, 360, 375, 390, 412, 480, 768, 1024, 1280, 1440, 1920):
                 page.set_viewport_size({"width": width, "height": 850})
-                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                assert_no_overflow()
                 expect(page.get_by_role("checkbox", name="Select physical row 2")).to_be_checked()
             page.set_viewport_size({"width": 412, "height": 850})
             capture("mobile-quick-start")
@@ -262,20 +287,45 @@ def test_secure_chrome_dashboard_workflow(tmp_path, monkeypatch):
             expect(page.get_by_role("navigation", name="Dashboard")).to_be_hidden()
             page.locator("#record-cards").get_by_text("Record details").first.click()
             expect(page.locator("#record-cards").get_by_text("Line two", exact=False).first).to_be_visible()
-            capture("mobile-record-cards")
+            assert page.locator("#record-cards .record-toggle").first.bounding_box()["height"] >= 44
+            capture("mobile-record-cards", "#record-manager")
+            page.set_viewport_size({"width": 740, "height": 360})
+            assert_no_overflow()
+            expect(page.get_by_role("checkbox", name="Select physical row 2")).to_be_checked()
             page.set_viewport_size({"width": 1280, "height": 850})
+            page.route("**/quick/*/run", lambda route: route.fulfill(
+                status=409, json={"detail": "This sequence is already registered for this project. Refresh records."}),
+                times=1)
+            page.get_by_role("button", name="Start Batch", exact=True).click()
+            expect(page.locator("#quick-start-error")).to_contain_text("already registered for this project")
+            expect(page.get_by_role("checkbox", name="Select physical row 2", exact=True)).to_be_checked()
+            page.get_by_role("button", name="Refresh records and review jobs").click()
+            expect(page.locator("#quick-start-error")).to_be_hidden()
+            expect(page.get_by_role("checkbox", name="Select physical row 2", exact=True)).to_be_checked()
             page.get_by_role("button", name="Start Batch", exact=True).click()
             expect(page.locator("#job-rows")).to_contain_text("Completed")
             page.set_viewport_size({"width": 360, "height": 800})
             expect(page.locator("#job-cards")).to_contain_text("Completed")
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert_no_overflow()
             capture("mobile-jobs")
             page.get_by_role("button", name="Menu").click()
             page.get_by_role("button", name="Downloads", exact=True).click()
             expect(page.locator("#download-cards")).to_contain_text("Validated")
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert_no_overflow()
             capture("mobile-downloads")
             page.set_viewport_size({"width": 1280, "height": 850})
+            page.get_by_role("button", name="Quick Start", exact=True).click()
+            page.get_by_role("button", name="Preview records").click()
+            registered = page.get_by_role("checkbox", name="Select physical row 2", exact=True)
+            expect(registered).to_be_disabled()
+            expect(registered).to_have_attribute("aria-description", "Already downloaded")
+            page.get_by_role("button", name="Review job", exact=True).click()
+            review = page.get_by_role("dialog", name="Review job 1 · Sequence 27")
+            expect(review.get_by_role("link", name="Download file")).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(review).to_be_hidden()
+            page.get_by_role("button", name="Projects", exact=True).click()
+            expect(page.get_by_role("heading", name="Projects", exact=True)).to_be_visible()
             page.get_by_text("Advanced Tools", exact=True).click()
             page.get_by_role("button", name="Data Sources", exact=True).click()
             page.locator("#upload-files").set_input_files([
@@ -302,7 +352,7 @@ def test_secure_chrome_dashboard_workflow(tmp_path, monkeypatch):
             expect(page.get_by_text("Export approved report")).to_be_visible()
             page.get_by_role("button", name="Quick Start", exact=True).click()
             large = b"Topic,Blog URL,Sequence,Prompt\n" + b"".join(
-                f"Example {n},https://example.com/{n},{n},Prompt {n}\n".encode() for n in range(100, 136))
+                f"Example {n},https://example.com/{n}/{('long' * 80)},{n},Prompt {n}\n".encode() for n in range(100, 136))
             page.locator("#quick-file").set_input_files({"name": "Large.csv", "mimeType": "text/csv", "buffer": large})
             page.get_by_role("button", name="Upload and select").click()
             expect(page.locator("#quick-source").locator("option:checked")).to_have_text("Large.csv")
@@ -315,6 +365,22 @@ def test_secure_chrome_dashboard_workflow(tmp_path, monkeypatch):
             page.get_by_role("button", name="Previous", exact=True).click()
             expect(page.get_by_role("checkbox", name="Select physical row 2", exact=True)).to_be_checked()
             expect(page.locator("#record-execution")).to_contain_text("2 batches")
+            page.get_by_role("button", name="Select all eligible in scope").click()
+            expect(page.locator("#record-execution")).to_contain_text("36 batches")
+            page.set_viewport_size({"width": 320, "height": 740})
+            page.locator("#record-cards").get_by_text("Record details").first.click()
+            assert_no_overflow()
+            page.locator("#record-cards").get_by_role("button", name="Edit").first.click()
+            dialog = page.get_by_role("dialog", name="Edit row 2")
+            dialog.get_by_label("Source URL").fill("invalid")
+            dialog.get_by_role("button", name="Save local edits").click()
+            first_card = page.locator("#record-cards article").first
+            expect(first_card.get_by_role("checkbox")).to_be_disabled()
+            expect(first_card.get_by_role("checkbox")).to_have_attribute(
+                "aria-description", "Blog URL must be an HTTP or HTTPS address.")
+            first_card.get_by_role("button", name="Edit").click()
+            dialog.get_by_role("button", name="Reset to source values").click()
+            expect(first_card.get_by_role("checkbox")).to_be_enabled()
             assert errors == []
         finally:
             browser.close()

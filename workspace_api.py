@@ -2,6 +2,8 @@
 import hashlib
 import unicodedata
 import json
+import logging
+import sqlite3
 from itertools import zip_longest
 from pathlib import PureWindowsPath
 from uuid import uuid4
@@ -12,12 +14,14 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from datasets import MAX_FILE, bounds, cell, letter, read_upload, selected_cells
-from job_store import DEFAULT_NOTEBOOK_PROFILE
+from job_store import DEFAULT_NOTEBOOK_PROFILE, integrity_detail
 from notebook_workflow import notebook_identity
 from quick_video import (QuickConfig, QuickStart, RecordEdit, RecordSelection, annotate,
                          partition_rows, profile, record_hash, record_page, worksheet_jobs, worksheet_revision)
 from sheets_source import discover, fetch_worksheets, spreadsheet_identity
 from workflows import ACTIONS, OPERATORS, TEMPLATES, Workflow, execution_preview, suggest
+
+LOGGER = logging.getLogger("contentflow.registration")
 
 
 def queue_index(db, project_id, snapshot):
@@ -36,7 +40,7 @@ def enqueue(db, project_id, plan_id, snapshot, *, job_ids=None, index=None):
     inserted = 0
     for record in snapshot["included"]:
         data = record["inputs"]
-        canonical = data.get("notebook_url")
+        canonical = (data.get("notebook_url") or "").strip() or None
         existing = db.execute(
             "SELECT id,record_id,blog_keyword,blog_url,prompt,notebook_url FROM jobs WHERE project_id=? AND sequence_key=?",
             (project_id, int(data["sequence"])),
@@ -44,22 +48,30 @@ def enqueue(db, project_id, plan_id, snapshot, *, job_ids=None, index=None):
         if existing is not None:
             expected = (data.get("label", ""), data.get("source_url", ""), data.get("prompt", ""))
             if tuple(existing)[2:5] != expected or (canonical and existing["notebook_url"] != canonical):
-                raise ValueError(f"Sequence {data['sequence']} already belongs to a different job.")
+                raise ValueError(f"Sequence {data['sequence']} is already registered for this project with different inputs.")
             linked = db.execute("SELECT action,record FROM workflow_jobs WHERE job_id=?", (existing["id"],)).fetchone()
             if linked and (linked["action"] != queue or json.loads(linked["record"])["inputs"] != data):
                 raise ValueError(f"Sequence {data['sequence']} was already queued with different workflow inputs.")
+            if job_ids is not None:
+                raise ValueError(f"Sequence {data['sequence']} is already registered for this project. Refresh records and review the job.")
             continue
         if record["row"] in known_rows:
-            raise ValueError("This worksheet row already has a job. Review the registered job before proceeding.")
+            raise ValueError(f"Worksheet row {record['row']} already has a job. Use Refresh records, then Review job.")
         identity = notebook_identity(canonical)
         if identity and identity in notebooks:
-            raise ValueError("A selected notebook already belongs to another job.")
-        cursor = db.execute(
-            """INSERT INTO jobs(project_id,record_id,sequence,sequence_key,blog_keyword,blog_url,prompt,notebook_url)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (project_id, str(record["row"]), data["sequence"], int(data["sequence"]), data.get("label", ""),
-             data.get("source_url", ""), data.get("prompt", ""), canonical),
-        )
+            raise ValueError(f"The notebook for sequence {data['sequence']} is already associated with another job.")
+        try:
+            cursor = db.execute(
+                """INSERT INTO jobs(project_id,record_id,sequence,sequence_key,blog_keyword,blog_url,prompt,notebook_url)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (project_id, str(record["row"]), data["sequence"], int(data["sequence"]), data.get("label", ""),
+                 data.get("source_url", ""), data.get("prompt", ""), canonical),
+            )
+        except sqlite3.IntegrityError as error:
+            LOGGER.warning("Job registration rejected project=%d row=%d sequence=%s code=%s",
+                           project_id, record["row"], data["sequence"], error.sqlite_errorname)
+            detail = integrity_detail(error) or "Job registration failed a database integrity check."
+            raise HTTPException(409, f"Row {record['row']}, sequence {data['sequence']}. {detail}") from None
         db.execute("INSERT INTO workflow_jobs VALUES (?,?,?,?)",
                    (cursor.lastrowid, plan_id, queue, json.dumps(record)))
         if job_ids is not None:
@@ -460,6 +472,7 @@ def attach(app):
             raise ValueError("Choose a valid page, page size, or search.")
         with store().transaction() as db:
             _, snapshot = get_quick_plan(db, project_id, plan_id)
+            check_revision(db, project_id, snapshot)
         return record_page(snapshot, search, status, page, size, eligible_only)
 
     @app.put("/api/workspace/{project_id}/quick/records/{row}")
@@ -475,8 +488,17 @@ def attach(app):
             if plan["approved_at"] or record is None:
                 raise ValueError("Select an unregistered record from a current preview to edit it.")
             quick = snapshot["quick"]
+            sequences = [int(value) for value in (record["inputs"].get("sequence", ""),
+                         record["values"].get("sequence", "").strip().removesuffix(".0"))
+                         if value.isascii() and value.isdecimal() and len(value) <= 9]
+            registered = any(db.execute("SELECT id FROM jobs WHERE project_id=? AND sequence_key=?",
+                                        (project_id, sequence)).fetchone() for sequence in sequences)
+            notebooks, known_rows = queue_index(db, project_id, snapshot)
+            if registered or row in known_rows or notebook_identity(record["inputs"].get("notebook_url")) in notebooks:
+                raise ValueError("This record now has a registered job. Refresh the records to review it.")
             key = (quick["source_id"], quick["sheet"], row)
-            changes = {field: value for field, value in data.values.items() if value != record["values"].get(field, "")}
+            values = record.get("local_values", {}) | data.values if data.values else {}
+            changes = {field: value for field, value in values.items() if value != record["values"].get(field, "")}
             if changes:
                 db.execute("""INSERT INTO record_overrides VALUES (?,?,?,?,?)
                     ON CONFLICT(source_id,sheet,physical_row) DO UPDATE
@@ -514,8 +536,6 @@ def attach(app):
         manager = app.state.manager
         if manager.live and not data.live_approval:
             raise HTTPException(403, "Explicit approval is required for these live rows.")
-        manager.ensure_idle()
-        manager.before_start()
         profile = app.state.notebook.selected()
         with store().transaction() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -551,16 +571,15 @@ def attach(app):
                         snapshot = group
                     job_ids = []
                     enqueue(db, project_id, group_id, group, job_ids=job_ids, index=registered)
-                    if len(job_ids) != len(records):
-                        raise ValueError("A selected record was already queued. Refresh before starting.")
                     batches.append(job_ids)
                 result = dict(inserted=len(data.rows), duplicates=0, rows=data.rows, job_ids=batches[0],
                               groups=batches)
                 db.execute("""UPDATE execution_plans SET snapshot=?,approved_at=CURRENT_TIMESTAMP,result=? WHERE id=?""",
                            (json.dumps(snapshot), json.dumps(result), plan_id))
-        result["batch_id"] = manager.start(project_id, result["job_ids"], expected_profile=profile)
-        with store().transaction() as db:
+            prepared = manager.prepare_start(db, project_id, result["job_ids"], expected_profile=profile)
+            result["batch_id"] = prepared[0]
             db.execute("UPDATE execution_plans SET result=? WHERE id=?", (json.dumps(result), plan_id))
+        manager.launch(*prepared)
         return result
 
     @app.post("/api/workspace/{project_id}/plan/{plan_id}/approve")

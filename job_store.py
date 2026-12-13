@@ -8,6 +8,15 @@ from config import FBE_OUTPUT_DIR, FBE_PREFIX, OUTPUT_DIR
 from output_paths import checked_output_file, fbe_video_path, project_output
 from spreadsheet_reader import DEFAULT_COLUMNS, FBE_SHEET
 
+
+def integrity_detail(error):
+    return {
+        "UNIQUE constraint failed: projects.prefix": "This project prefix is already in use. Choose a different prefix.",
+        "UNIQUE constraint failed: jobs.project_id, jobs.sequence_key": "This sequence is already registered for this project. Refresh records and review the job.",
+        "UNIQUE constraint failed: jobs.notebook_url": "This notebook is already associated with another job.",
+        "UNIQUE constraint failed: jobs.output_path": "This output filename is already registered for another job.",
+    }.get(str(error))
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
  id INTEGER PRIMARY KEY, name TEXT NOT NULL, prefix TEXT NOT NULL UNIQUE,
@@ -221,31 +230,34 @@ class JobStore:
         return fbe_video_path(sequence, title, directory)
 
     def begin_batch(self, project_id, ids, limit, *, notebook_profile=None):
-        if not ids or len(set(ids)) != len(ids) or len(ids) > limit:
-            raise ValueError("Select distinct jobs within the configured batch size.")
         with self.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM batches WHERE status IN ('running','paused')").fetchone():
-                raise ValueError("A batch is already active.")
-            eligible = {row["id"]: row for row in db.execute("""
-                SELECT j.id,j.status,j.batch_id,j.attempts,e.detail AS profile FROM jobs j
-                LEFT JOIN events e ON e.batch_id=j.batch_id AND e.status='notebook_profile'
-                WHERE j.project_id=?""", (project_id,)) if row["status"] in RETRYABLE}
-            if not set(ids) <= eligible.keys():
-                raise ValueError("Only pending, blocked, failed, or cancelled jobs in this project may run.")
-            if notebook_profile:
-                for job_id in ids:
-                    job = eligible[job_id]
-                    if job["batch_id"] is not None or job["attempts"]:
-                        if (job["profile"] or DEFAULT_NOTEBOOK_PROFILE) != notebook_profile:
-                            raise ValueError("These jobs are assigned to a different Notebook profile. Select their original profile to resume.")
-            batch_id = db.execute("INSERT INTO batches(status) VALUES ('running')").lastrowid
-            db.executemany("UPDATE jobs SET batch_id=?,status='queued',error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                           [(batch_id, job_id) for job_id in ids])
-            self._event(db, "running", batch=batch_id)
-            if notebook_profile:
-                self._event(db, "notebook_profile", batch=batch_id, detail=notebook_profile)
-            return batch_id
+            return self.register_batch(db, project_id, ids, limit, notebook_profile=notebook_profile)
+
+    def register_batch(self, db, project_id, ids, limit, *, notebook_profile=None):
+        if not ids or len(set(ids)) != len(ids) or len(ids) > limit:
+            raise ValueError("Select distinct jobs within the configured batch size.")
+        if db.execute("SELECT 1 FROM batches WHERE status IN ('running','paused')").fetchone():
+            raise ValueError("A batch is already active.")
+        eligible = {row["id"]: row for row in db.execute("""
+            SELECT j.id,j.status,j.batch_id,j.attempts,e.detail AS profile FROM jobs j
+            LEFT JOIN events e ON e.batch_id=j.batch_id AND e.status='notebook_profile'
+            WHERE j.project_id=?""", (project_id,)) if row["status"] in RETRYABLE}
+        if not set(ids) <= eligible.keys():
+            raise ValueError("Only pending, blocked, failed, or cancelled jobs in this project may run.")
+        if notebook_profile:
+            for job_id in ids:
+                job = eligible[job_id]
+                if job["batch_id"] is not None or job["attempts"]:
+                    if (job["profile"] or DEFAULT_NOTEBOOK_PROFILE) != notebook_profile:
+                        raise ValueError("These jobs are assigned to a different Notebook profile. Select their original profile to resume.")
+        batch_id = db.execute("INSERT INTO batches(status) VALUES ('running')").lastrowid
+        db.executemany("UPDATE jobs SET batch_id=?,status='queued',error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                       [(batch_id, job_id) for job_id in ids])
+        self._event(db, "running", batch=batch_id)
+        if notebook_profile:
+            self._event(db, "notebook_profile", batch=batch_id, detail=notebook_profile)
+        return batch_id
 
     @staticmethod
     def _event(db, status, job=None, batch=None, detail=None):

@@ -93,7 +93,7 @@ def test_pages_status_ranges_and_large_selection(tmp_path, monkeypatch):
         assert error.value.code == 404
         with store.transaction() as db:
             data = json.loads(db.execute("SELECT sheets FROM data_sources WHERE id=?", (source,)).fetchone()[0])
-            data[0]["rows"][2][2] = "999"
+            data[0]["rows"][2][2] = "07"
             db.execute("UPDATE data_sources SET sheets=? WHERE id=?", (json.dumps(data), source))
         with pytest.raises(HTTPError) as error:
             request(base, "batches", {"project_id": 1, "ids": one["groups"][1]})
@@ -101,7 +101,7 @@ def test_pages_status_ranges_and_large_selection(tmp_path, monkeypatch):
         assert store.job(one["groups"][1][0])["status"] == "pending"
         refreshed = preview(base, config_data | {"row_target": "3"})
         changed_row, = request(base, PATH + f'quick/{refreshed["id"]}/records')["records"]
-        assert changed_row["inputs"]["sequence"] == "999"
+        assert changed_row["inputs"]["sequence"] == "07"
         assert changed_row["job"]["id"] == one["groups"][1][0]
         thirty = preview(base, params(source, batch_size=10, concurrency=3))
         plan = run(thirty, list(range(20, 50)))
@@ -141,6 +141,14 @@ def test_local_edits_and_read_only_refresh_conflict(tmp_path, monkeypatch):
         valid = preview(base, data)
         row, = request(base, PATH + f'quick/{valid["id"]}/records')["records"]
         assert row["kind"] == "eligible" and row["inputs"]["source_url"].endswith("/local")
+        assert edit(base, valid, 2, {"label": "Local topic"})["edited"]
+        with pytest.raises(HTTPError) as error:
+            request(base, PATH + f'quick/{valid["id"]}/records')
+        assert "local edits changed" in error.value.read().decode()
+        updated = preview(base, data)
+        row, = request(base, PATH + f'quick/{updated["id"]}/records')["records"]
+        assert row["inputs"]["prompt"] == "  Local prompt\nSecond line  "
+        assert row["inputs"]["source_url"].endswith("/local") and row["inputs"]["label"] == "Local topic"
 
         incoming = [rows[0], ["Changed source", "https://example.com/new", "12", "New source prompt"]]
         calls = []

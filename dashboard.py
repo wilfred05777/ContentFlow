@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import logging
 import os
 import re
 import sqlite3
@@ -22,13 +23,14 @@ from config import DEMO_DB, LIVE_DB, OUTPUT_DIR, ROOT
 from demo_workflow import demo_session
 from download_manager import is_mp4
 from google_oauth import GoogleConnection
-from job_store import JobStore
+from job_store import JobStore, integrity_detail
 from notebook_workflow import live_session
 from notebook_connections import NotebookConnections, ProfileInput
 from output_paths import checked_output_file, initialize_directories, output_setting, project_output, resolve_output
 from spreadsheet_reader import DEFAULT_COLUMNS, column_index, parse_csv, parse_rows, read_google_rows
 
 WEB = ROOT / "dashboard_web"
+LOGGER = logging.getLogger("contentflow.dashboard")
 
 
 class ProjectInput(BaseModel):
@@ -161,7 +163,11 @@ def create_app(db_path: Path, *, live=False, session=None):
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def conflict(request, error):
-        return JSONResponse({"detail": "The project prefix, notebook, or output path is already in use."}, status_code=409)
+        detail = integrity_detail(error) or "The operation failed a database integrity check."
+        route = request.scope.get("route")
+        LOGGER.warning("Database rejected operation=%s code=%s detail=%s",
+                       getattr(route, "name", "unknown"), error.sqlite_errorname, detail)
+        return JSONResponse({"detail": detail}, status_code=409)
 
     @app.get("/")
     def home():
@@ -199,8 +205,12 @@ def create_app(db_path: Path, *, live=False, session=None):
                 downloads.append({**job, "filename": path.name})
             elif job["status"] == "completed" and job["download_status"] == "validated":
                 unavailable.append({**job, "filename": Path(job["output_path"] or "").name})
+        project_batch = store.rows("""SELECT b.* FROM batches b WHERE EXISTS
+            (SELECT 1 FROM jobs j WHERE j.batch_id=b.id AND j.project_id=?) ORDER BY b.id DESC LIMIT 1""",
+                                   (project_id,))
         return dict(metrics=metrics, unavailable_downloads=unavailable, live=live, projects=store.projects(), settings=settings, jobs=jobs, downloads=downloads,
                     events=events,
+                    project_batch=next(iter(project_batch), None),
                     batch=next(iter(store.rows("SELECT * FROM batches ORDER BY id DESC LIMIT 1")), None))
 
     @app.post("/api/projects")

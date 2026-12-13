@@ -123,6 +123,7 @@ function active() { return ["running", "paused"].includes(state.batch?.status); 
 
 const jobLabels = {
   pending: "Pending", queued: "Pending", opening_notebook: "Opening notebook", notebook_created: "Notebook created",
+  running: "Running", paused: "Paused", blocked: "Blocked",
   source_importing: "Importing source", source_verified: "Source ready", generation_submitted: "Generation submitted",
   generating: "Generating", video_ready: "Video ready", downloading: "Downloading", validating: "Validating",
   validating_video: "Validating MP4", downloaded: "Downloaded", completed: "Completed", failed: "Failed",
@@ -130,6 +131,17 @@ const jobLabels = {
   ready: "Video ready", validated: "Validated"
 };
 const jobLabel = value => jobLabels[value] || value;
+const dateTime = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
+
+function timestamp(value) {
+  if (!value) return node("span", "Time unavailable");
+  const utc = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? value.replace(" ", "T") + "Z" : value;
+  const date = new Date(utc);
+  if (Number.isNaN(date.getTime())) return node("span", value);
+  const time = node("time", dateTime.format(date));
+  time.dateTime = date.toISOString();
+  return time;
+}
 
 function reviewJob(id, sequence, select = false) {
   $("search").value = sequence;
@@ -178,7 +190,9 @@ function renderJobs() {
       : job.checkpoint === "source_intent" ? "Import requested"
       : ["pending", "notebook_intent", "notebook_created"].includes(job.checkpoint) ? "Pending" : "Source ready";
     const status = job.status === "blocked"
-      ? (/quota|capacity|HTTP 429/i.test(job.error) ? "Blocked by service limit" : "Requires manual intervention") : jobLabel(job.status);
+      ? (/maximum number of notebooks|notebook limit|capacity/i.test(job.error) ? "Blocked by Notebook account capacity"
+        : /quota|HTTP 429/i.test(job.error) ? "Blocked by service limit" : "Requires manual intervention")
+      : jobLabel(job.status);
     const card = node("article");
     card.className = "record-card";
     const title = node("div");
@@ -186,12 +200,19 @@ function renderJobs() {
     const mobileTick = tick.cloneNode(true);
     mobileTick.checked = tick.checked;
     mobileTick.onchange = () => choose(mobileTick.checked);
-    title.append(mobileTick, node("strong", "Sequence " + job.sequence), node("span", status));
+    const checkboxLabel = node("label"), badge = node("span", status);
+    checkboxLabel.className = "record-toggle";
+    checkboxLabel.append(mobileTick);
+    badge.className = "status-chip";
+    badge.dataset.status = job.status;
+    title.append(checkboxLabel, node("strong", "Sequence " + job.sequence), badge);
     const mobileDetails = node("details");
     mobileDetails.dataset.job = job.id;
     mobileDetails.open = Boolean($("job-cards").querySelector(`details[data-job="${job.id}"]`)?.open);
+    const updated = node("p", "Updated ");
+    updated.append(timestamp(job.updated_at));
     mobileDetails.append(node("summary", "Job details"), node("p", "Source " + sourceStatus),
-      node("p", "Updated " + job.updated_at), link(job.notebook_url, job.notebook_url),
+      updated, link(job.notebook_url, job.notebook_url),
       node("p", job.output_path?.split(/[\\/]/).pop()), node("pre", job.prompt));
     card.append(title, node("h3", job.blog_keyword || "Job " + job.id), node("p", job.error), mobileDetails);
     cards.push(card);
@@ -209,7 +230,10 @@ function render() {
   $("source").options[1].disabled = !state.live;
   options($("project"), state.projects, projectId, p => p.name);
   const status = state.batch?.status;
-  $("batch").textContent = status ? `Batch ${state.batch.id} · ${status}` : "No batches yet";
+  const projectBatch = state.project_batch;
+  $("batch").textContent = projectBatch ? `Batch ${projectBatch.id} · ${projectBatch.status}` : "No batches for this project";
+  const projectBatchActive = active() && projectBatch?.id === state.batch.id;
+  if (active() && !projectBatchActive) $("batch").textContent += " · Another project has an active batch";
   for (const id of selected) {
     if (!state.jobs.some(job => job.id === id && retryable.has(job.status))) selected.delete(id);
   }
@@ -225,12 +249,12 @@ function render() {
     ["Blocked jobs", state.jobs.filter(job => job.status === "blocked").length]
   ];
   $("counts").replaceChildren(...counts.map(([name, count]) => node("p", `${name} · ${count}`)));
-  const batchJobs = state.jobs.filter(job => state.batch && job.batch_id === state.batch.id);
+  const batchJobs = state.jobs.filter(job => projectBatch && job.batch_id === projectBatch.id);
   const resolved = batchJobs.filter(job => ["completed", "failed", "blocked", "cancelled"].includes(job.status)).length;
   $("progress").textContent = batchJobs.length ? `${resolved} of ${batchJobs.length} resolved for this project` : "No jobs in the current batch for this project.";
   $("jobs-progress").textContent = $("progress").textContent;
   document.querySelectorAll("[data-batch]").forEach(button => {
-    button.disabled = !active() || (button.dataset.batch === "pause" && status === "paused")
+    button.disabled = !projectBatchActive || (button.dataset.batch === "pause" && status === "paused")
       || (button.dataset.batch === "resume" && status !== "paused");
   });
   const jobKey = projectId + ":" + JSON.stringify(state.jobs.map(job => [job.id, job.status, job.updated_at, job.error, job.checkpoint, job.output_path]));
@@ -272,6 +296,7 @@ function renderDownloads() {
       if (valid && state.live) {
         actions.append(button("Preview video", () => {
           $("video-dialog-title").textContent = job.video_title;
+          $("video-status").textContent = "Loading video…";
           $("video-preview").src = path + "?preview=true";
           $("video-dialog").showModal();
         }), button("Play on Windows host", perform(async () => {
@@ -286,14 +311,20 @@ function renderDownloads() {
     card.className = "record-card";
     const status = valid ? "Validated" : "Missing, unreadable or invalid";
     const bytes = new Intl.NumberFormat().format(job.file_size ?? 0) + " bytes";
+    const fileMeta = node("p", bytes + " · ");
+    fileMeta.append(timestamp(job.downloaded_at));
     card.append(node("h3", job.video_title), node("p", "Sequence " + job.sequence + " · " + status),
-      node("p", job.filename), node("p", bytes + " · " + (job.downloaded_at || "Time unavailable")), fileActions());
+      node("p", job.filename), fileMeta, fileActions());
     cards.push(card);
-    return row(job.sequence, job.video_title, job.filename, bytes, job.downloaded_at, status, fileActions());
+    return row(job.sequence, job.video_title, job.filename, bytes, timestamp(job.downloaded_at), status, fileActions());
   }));
   $("download-cards").replaceChildren(...cards);
 }
 
+$("video-preview").onloadedmetadata = () => { $("video-status").textContent = ""; };
+$("video-preview").onerror = () => {
+  if ($("video-dialog").open) $("video-status").textContent = "This video could not be played in the browser. Use Download MP4 to save the file.";
+};
 $("video-dialog").onclose = () => {
   $("video-preview").pause();
   $("video-preview").removeAttribute("src");

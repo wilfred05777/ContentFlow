@@ -17,3 +17,5 @@ Spacing uses 4, 8, 12, 16, 24 and 32 px steps. Buttons use an 8 px radius, panel
 Below 768 px, the compact application bar contains the navigation toggle. At tablet widths the workspace has more padding and permitted grids gain columns as content fits. At 1024 px and wider, the navigation is persistent and the record, job and download tables replace their mobile cards. The record table scrolls inside its own container. The cards and tables share state and underlying records.
 
 The record editor and video viewer use native dialogs. Record findings explain ineligibility in text. Expandable cards expose details on touch and keyboard. The layout includes safe-area padding and honors reduced motion. The [responsive checklist](RESPONSIVE-TESTING.md) covers viewport and keyboard acceptance.
+
+Execution paths, prompts and URLs wrap within their containers. The record list indicates when it is loading and temporarily prevents interaction with the previous page. Jobs groups its status counts and filters above the results. Jobs and Downloads display timestamps in the browser's local format.

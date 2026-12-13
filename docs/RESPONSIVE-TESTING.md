@@ -26,7 +26,7 @@ $env:CONTENTFLOW_SCREENSHOTS = '.pytest_cache\v031-screenshots'
 .\.venv\Scripts\python.exe -m pytest -q tests/test_workspace.py -k secure_chrome_dashboard --basetemp .pytest_cache/v031-native-browser
 ```
 
-The opt-in test uses a temporary Chrome profile, sandboxing and demo fixture data. It takes desktop Quick Start and Record Manager screenshots and mobile Quick Start, navigation, record cards, Jobs and Downloads screenshots when the environment can launch Chrome. Run it from native Windows under an interactive account. In the managed session both sandboxed Chrome and Edge stopped during startup with a fatal `GPU process isn't usable` error and launch timeout. Neither browser reached localhost. No screenshots or browser-emulated viewport results were captured here.
+The opt-in test uses a temporary Chrome profile, sandboxing and demo fixture data. It checks all eleven widths in the table and a 740 × 360 landscape viewport. It verifies page overflow, selections across pages and viewport changes, the drawer, job review, local validation and reset, and the visible reason for a disabled selection. The follow-up run passed after launching Chrome through the authorized Windows command runner. The demo screenshots captured in this workspace are in `test-results/v031-browser-screenshots/` (desktop Quick Start and Record Manager, mobile Quick Start, navigation, record cards, Jobs and Downloads). The commands above reproduce the test from native Windows under your own interactive account.
 
 ## Physical Android and future deployment
 

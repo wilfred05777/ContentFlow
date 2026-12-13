@@ -7,7 +7,7 @@ const quickRoles = {
 const quickManualFields = ["Sequence", "Topic", "Blog URL", "Generation prompt", "Notebook URL", "Artifact title"];
 const quickPicked = new Set();
 let quickSheets = [], quickPlan = null, quickRevision = 0, quickSourceRequest = 0;
-let quickBusy = false, manualRows = [];
+let quickBusy = false, sourceRefreshing = false, manualRows = [];
 
 function updateQuickOutputHint() {
   const project = state?.projects.find(item => item.id === projectId);
@@ -23,7 +23,8 @@ function updateQuickStart() {
     : "Live mode · " + notebookProfileName() + ". " + (generating
       ? "Checked jobs may create or resume notebooks, import sources, submit Short videos, and download them."
       : "Checked jobs open existing notebooks and download completed videos.");
-  $("quick-start").disabled = quickBusy || !quickPlan || !quickPicked.size || active()
+  $("quick-start").disabled = quickBusy || sourceRefreshing || !quickPlan || !$("record-list").hasAttribute("data-ready")
+    || !quickPicked.size || active()
     || Boolean(quickPlan.missing_sequences.length)
     || (live && (!$("quick-approval").checked || !notebookConnection || notebookConnection.busy
       || quickPlan?.notebook_profile !== notebookConnection.selected));
@@ -36,7 +37,11 @@ function invalidateQuick(clear = true) {
   if (clear) quickPicked.clear();
   $("quick-approval").checked = false;
   $("quick-results").hidden = true;
+  $("record-list").removeAttribute("data-ready");
+  $("quick-preview").disabled = $("quick-sheet").value === "";
   $("quick-summary").textContent = "";
+  $("quick-start-error").hidden = true;
+  $("quick-start-recovery").hidden = true;
   updateQuickStart();
 }
 
@@ -115,7 +120,6 @@ function drawQuickWorksheet(preset = null) {
     label.append(select);
     return label;
   }));
-  $("quick-preview").disabled = !sheet;
   $("quick-concurrency").max = $("quick-size").value;
   $("quick-target").value = preset?.sequences ? "sequences" : preset?.row_target && preset.row_target !== "*" ? "rows" : "all";
   $("quick-target-value").value = preset?.sequences || (preset?.row_target !== "*" ? preset?.row_target : "") || "";
@@ -132,6 +136,7 @@ function drawQuickTarget() {
   $("record-scope-value").value = $("quick-target-value").value;
   $("record-scope-label").hidden = !required;
   $("quick-target-caption").textContent = target === "rows" ? "Physical rows, e.g. 2–11 or 2, 4, 9" : "Sequences, e.g. 02, 07, 10";
+  $("record-scope-caption").textContent = $("quick-target-caption").textContent;
 }
 
 function readQuick() {
@@ -206,19 +211,38 @@ $("quick-size").onchange = () => {
 };
 $("quick-config").oninput = event => {
   if (event.target.id === "quick-target-value") drawQuickTarget();
+  if (event.target.id === "quick-size") $("quick-size").onchange();
   invalidateQuick(false);
 };
 $("quick-approval").onchange = updateQuickStart;
 $("quick-builder").onclick = () => { draft(quickPlan.config); show("builder"); };
+$("quick-start-recovery").onclick = () => {
+  $("quick-preview").scrollIntoView({block: "center"});
+  $("quick-preview").focus({preventScroll: true});
+  $("quick-preview").click();
+};
 $("quick-start").onclick = perform(async () => {
   const path = workspacePath();
+  const revision = quickRevision;
   quickBusy = true;
+  $("quick-start-error").hidden = true;
+  $("quick-start-recovery").hidden = true;
   updateQuickStart();
   try {
-    const result = await api(path + "quick/" + quickPlan.id + "/run", "POST", {
-      rows: [...quickPicked].sort((a, b) => a - b), live_approval: $("quick-approval").checked,
-      notebook_profile: quickPlan.notebook_profile
-    });
+    let result;
+    try {
+      result = await api(path + "quick/" + quickPlan.id + "/run", "POST", {
+        rows: [...quickPicked].sort((a, b) => a - b), live_approval: $("quick-approval").checked,
+        notebook_profile: quickPlan.notebook_profile
+      });
+    } catch (error) {
+      if (revision === quickRevision && path === workspacePath()) {
+        $("quick-start-error").textContent = error.message;
+        $("quick-start-error").hidden = false;
+        $("quick-start-recovery").hidden = !/refresh|already associated|preview/i.test(error.message);
+      }
+      return;
+    }
     if (path !== workspacePath()) return;
     invalidateQuick();
     await refresh();
@@ -226,7 +250,7 @@ $("quick-start").onclick = perform(async () => {
     renderJobs();
     show("jobs");
     $("notice").textContent = "Started batch " + result.batch_id + "."
-      + (result.groups.length > 1 ? " " + (result.groups.length - 1) + " more batches are pending in Jobs." : "");
+      + (result.groups.length > 1 ? " Start the " + (result.groups.length - 1) + " remaining batches manually in Jobs." : "");
   } finally {
     quickBusy = false;
     updateQuickStart();

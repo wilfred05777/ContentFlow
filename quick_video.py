@@ -145,7 +145,7 @@ def worksheet_jobs(db, project_id, source_id, sheet):
         FROM jobs j JOIN workflow_jobs w ON w.job_id=j.id JOIN execution_plans e ON e.id=w.plan_id
         WHERE j.project_id=? AND json_extract(e.snapshot,'$.config.source_id')=?
           AND json_extract(e.snapshot,'$.config.sheet')=?
-        ORDER BY j.id DESC
+        ORDER BY j.id
     """, (project_id, source_id, sheet))
     return {int(job["record_id"]): dict(job) for job in jobs if job["record_id"].isdigit()}
 
@@ -206,7 +206,7 @@ def annotate(snapshot, config, store, project_id):
                 snapshot["excluded"] += 1
                 continue
             found.add(sequence)
-            existing = jobs.get(sequence) or known_rows.get(record["row"])
+            existing = known_rows.get(record["row"]) or jobs.get(sequence)
             notebook = notebook_identity(inputs.get("notebook_url"))
             previous = record["values"].get("sequence", "").strip()
             original_sequence = re.fullmatch(r"([0-9]{1,9})(?:\.0+)?", previous)

@@ -1,11 +1,15 @@
 import asyncio
 import json
+import logging
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 from download_manager import existing_result
-from job_store import DEFAULT_NOTEBOOK_PROFILE
+from job_store import DEFAULT_NOTEBOOK_PROFILE, integrity_detail
 from output_paths import checked_output_file, project_output, workflow_video_path
+
+LOGGER = logging.getLogger("contentflow.batch")
 
 
 class JobBlocked(Exception):
@@ -35,6 +39,12 @@ class BatchManager:
             raise ValueError("Wait for the active browser batch to close.")
 
     def start(self, project_id, ids, *, expected_profile=None):
+        with self.store.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prepared = self.prepare_start(db, project_id, ids, expected_profile=expected_profile)
+        return self.launch(*prepared)
+
+    def prepare_start(self, db, project_id, ids, *, expected_profile=None):
         self.ensure_idle()
         self.before_start()
         settings = self.store.settings()
@@ -47,11 +57,11 @@ class BatchManager:
         settings["batch_size"] = project["default_batch_size"] or settings["batch_size"]
         if len(set(ids)) != len(ids) or not ids:
             raise ValueError("Select distinct jobs.")
-        approved = self.store.rows(
+        approved = db.execute(
             f"""SELECT w.plan_id,e.snapshot FROM workflow_jobs w JOIN execution_plans e ON e.id=w.plan_id
                 JOIN jobs j ON j.id=w.job_id WHERE j.project_id=? AND w.job_id IN ({','.join('?' for _ in ids)})""",
             (project_id, *ids),
-        )
+        ).fetchall()
         if approved:
             if len(approved) != len(ids) or len({item["plan_id"] for item in approved}) != 1:
                 raise ValueError("Select jobs from a single approved plan.")
@@ -62,11 +72,10 @@ class BatchManager:
                 from quick_video import record_hash, worksheet_revision
 
                 quick = snapshot["quick"]
-                with self.store.transaction() as db:
-                    _, sheet, edits, _ = worksheet_revision(db, project_id, quick["source_id"], quick["sheet"])
-                    ids_sql = ",".join("?" for _ in ids)
-                    pending_rows = {int(job["record_id"]) for job in db.execute(
-                        f"SELECT record_id FROM jobs WHERE batch_id IS NULL AND id IN ({ids_sql})", ids)}
+                _, sheet, edits, _ = worksheet_revision(db, project_id, quick["source_id"], quick["sheet"])
+                ids_sql = ",".join("?" for _ in ids)
+                pending_rows = {int(job["record_id"]) for job in db.execute(
+                    f"SELECT record_id FROM jobs WHERE batch_id IS NULL AND id IN ({ids_sql})", ids)}
                 local = {edit["physical_row"]: edit for edit in edits}
                 for record in snapshot["included"]:
                     row = record["row"]
@@ -77,8 +86,12 @@ class BatchManager:
             settings["output_dir"] = snapshot["default_output_setting"]
             settings["filename_template"] = snapshot["config"].get("filename_template", "")
             project.update(prefix=snapshot["project_prefix"], output_dir=snapshot["output_setting"])
-        batch = self.store.begin_batch(project_id, ids, settings["batch_size"],
-                                       notebook_profile=profile if self.live else None)
+        project_output(project, settings, live=self.live)
+        batch = self.store.register_batch(db, project_id, ids, settings["batch_size"],
+                                          notebook_profile=profile if self.live else None)
+        return batch, project, ids, settings
+
+    def launch(self, batch, project, ids, settings):
         self.batch_id = batch
         self.account_block = None
         self.last_action = 0.0
@@ -141,13 +154,18 @@ class BatchManager:
                             self.store.transition(job_id, "blocked", error=str(error))
                         except JobBlocked as error:
                             self.store.transition(job_id, "blocked", error=str(error))
+                        except sqlite3.IntegrityError as error:
+                            detail = integrity_detail(error) or "The job failed a database integrity check."
+                            LOGGER.warning("Job persistence rejected batch=%d job=%d code=%s detail=%s",
+                                           batch, job_id, error.sqlite_errorname, detail)
+                            self.store.transition(job_id, "blocked", error=detail)
                         except Exception as error:
                             self.store.transition(job_id, "failed", error=f"Operation failed ({type(error).__name__}).")
 
                 async with asyncio.TaskGroup() as group:
                     for job_id in ids:
                         group.create_task(run_one(job_id))
-            self.store.batch_status(batch, "finished")
+            self.store.batch_status(batch, "blocked" if self.account_block else "finished")
         except asyncio.CancelledError:
             self._unfinished(batch, "cancelled", "Cancelled by operator.")
             self.store.batch_status(batch, "cancelled")

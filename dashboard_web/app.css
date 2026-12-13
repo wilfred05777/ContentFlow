@@ -4,7 +4,7 @@
   --nav: #0f172a; --background: #f8fafc; --surface: #fff; --border: #e2e8f0;
   --text: #0f172a; --muted: #475569; --success: #16a34a; --warning: #d97706; --error: #dc2626;
   --s1: .25rem; --s2: .5rem; --s3: .75rem; --s4: 1rem; --s6: 1.5rem; --s8: 2rem;
-  --radius: .5rem; --card-radius: .75rem; --target: 2.75rem;
+  --radius: .5rem; --card-radius: .75rem; --target: 44px;
   font: 15px/1.55 Inter, "Segoe UI", system-ui, sans-serif;
   color: var(--text); background: var(--background);
 }
@@ -15,7 +15,7 @@ h1, h2, h3, h4 { line-height: 1.25; font-weight: 600; margin: 0 0 var(--s3); }
 h1 { font-size: 1.2rem; margin: 0; }
 h2 { font-size: clamp(1.45rem, 2.3vw, 1.85rem); margin-bottom: var(--s6); }
 h3 { font-size: 1.08rem; }
-p { margin: var(--s2) 0 var(--s3); }
+p { margin: var(--s2) 0 var(--s3); overflow-wrap: anywhere; }
 a { color: var(--primary-hover); overflow-wrap: anywhere; }
 aside { position: sticky; top: 0; z-index: 5; background: var(--nav); color: #f8fafc;
   padding: max(var(--s2), env(safe-area-inset-top)) max(var(--s4), env(safe-area-inset-right)) var(--s2) max(var(--s4), env(safe-area-inset-left)); }
@@ -37,6 +37,8 @@ header label { flex: 0 1 19rem; }
 #batch, #breadcrumb { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
 #notice { padding: var(--s3) var(--s4); border: 1px solid #99f6e4; border-radius: var(--radius); background: #f0fdfa; overflow-wrap: anywhere; }
 #notice:empty { display: none; }
+.inline-error { color: #991b1b; }
+#record-feedback:empty, #record-selection-help:empty { display: none; }
 section { background: var(--surface); padding: var(--s4); border: 1px solid var(--border); border-radius: var(--card-radius); }
 #quick { background: transparent; border: 0; padding: 0; }
 fieldset { min-width: 0; margin: var(--s4) 0; padding: var(--s3) var(--s4) var(--s4); border: 1px solid var(--border);
@@ -46,6 +48,7 @@ legend { font-weight: 600; padding: 0 var(--s2); }
 #quick fieldset > details { margin-top: var(--s2); }
 .grid, .cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 14rem),1fr)); gap: var(--s3); margin: var(--s3) 0; align-items: end; }
 .grid label { max-width: 36rem; }
+.job-filters { grid-template-columns: repeat(auto-fit,minmax(min(100%, 9rem),1fr)); }
 .cards p { background: #f1f5f9; margin: 0; padding: var(--s3); border-radius: var(--radius); font-variant-numeric: tabular-nums; }
 label { display: grid; gap: var(--s1); min-width: 0; max-width: 100%; font-weight: 500; }
 input, select, button, textarea { font: inherit; min-width: 0; max-width: 100%; min-height: var(--target);
@@ -124,6 +127,8 @@ dialog video { display: block; max-width: 100%; max-height: 60dvh; margin: var(-
   #quick-preview, #quick-start { width: 100%; }
   .record-filters { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
   .record-filters label:first-child { grid-column: 1 / -1; max-width: none; }
+  .job-filters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .job-filters label:first-child { grid-column: 1 / -1; }
   .cards { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
 @media (min-width: 768px) {

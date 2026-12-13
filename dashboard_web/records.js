@@ -130,6 +130,9 @@ function updateRecordSummary() {
   $("record-pick-page").disabled = !d.records.some(record => record.kind === "eligible" && !quickPicked.has(record.row));
   $("record-pick-all").disabled = d.eligible_rows.every(row => quickPicked.has(row));
   $("record-clear").disabled = !quickPicked.size;
+  $("record-selection-help").textContent = quickPicked.size
+    ? "Selection includes checked rows on other pages and rows hidden by search or status filters."
+    : "";
 }
 
 function selectionChanged() {
@@ -149,9 +152,12 @@ function drawExecutionGroups() {
   const size = quickPlan.config.batch_size, count = Math.ceil(quickPicked.size / size);
   $("record-execution").textContent = `${quickPicked.size} records · ${count} ${count === 1 ? "batch" : "batches"} · up to ${quickPlan.config.concurrency} concurrent jobs. `
     + `Output ${quickPlan.output_dir}. Filename ${quickPlan.filename_template}.`;
-  $("record-start-help").textContent = active() ? "Wait for the active batch to finish."
-    : count > 1 ? "The first batch starts now. Remaining approved groups wait in Jobs for you to start."
-    : state?.live && !$("quick-approval").checked ? "Approve the checked records and Notebook account to start." : "";
+  const help = [];
+  if (active()) help.push("Wait for the active batch to finish.");
+  if (quickPlan.missing_sequences.length) help.push("Resolve the missing sequence numbers before starting.");
+  if (state?.live && !$("quick-approval").checked) help.push("Approve the checked records and Notebook account to start.");
+  if (count > 1) help.push("Starting runs the first batch. Start the remaining approved batches from Jobs.");
+  $("record-start-help").textContent = help.join(" ");
   $("record-groups").hidden = false;
   if (!$("record-groups").open) return;
   const ordered = [...quickPicked].sort((a, b) => a - b), key = size + ":" + ordered.join(",");
@@ -173,24 +179,44 @@ async function loadRecordPage(page = 1) {
     eligible_only: $("quick-target").value === "eligible"
   });
   $("record-feedback").textContent = "Loading records…";
+  $("record-list").setAttribute("aria-busy", "true");
+  $("record-list").inert = true;
+  for (const id of ["record-pick-page", "record-pick-all", "quick-prev", "quick-next"]) $(id).disabled = true;
   try {
     const result = await api(path + "quick/" + plan.id + "/records?" + query);
     if (plan !== quickPlan || request !== recordRequest) return;
     recordPage = result;
     const eligible = new Set(result.eligible_rows);
-    for (const row of quickPicked) if (!eligible.has(row)) quickPicked.delete(row);
+    for (const row of quickPicked) {
+      if (!eligible.has(row)) {
+        quickPicked.delete(row);
+        $("quick-approval").checked = false;
+      }
+    }
     drawRecordPage();
+    $("record-list").inert = false;
+    $("record-list").setAttribute("data-ready", "");
     $("record-feedback").textContent = "";
     updateQuickStart();
   } catch (error) {
-    if (plan === quickPlan && request === recordRequest) $("record-feedback").textContent = error.message;
+    if (plan === quickPlan && request === recordRequest) {
+      $("record-feedback").textContent = error.message;
+      $("record-list").removeAttribute("data-ready");
+      $("quick-approval").checked = false;
+      updateQuickStart();
+    }
+  } finally {
+    if (request === recordRequest) $("record-list").removeAttribute("aria-busy");
   }
 }
 
 async function previewRecords(page = 1) {
-  if (!$("quick-config").reportValidity()) return;
+  if ($("quick-sheet").value === "" || !$("quick-config").reportValidity()) return;
   invalidateQuick(false);
   const revision = quickRevision, path = workspacePath(), data = readQuick();
+  recordPage = null;
+  $("quick-preview").disabled = true;
+  $("record-selection-help").textContent = "";
   $("quick-summary").textContent = "Validating records…";
   try {
     const plan = await api(path + "quick/preview?paged=true", "POST", data);
@@ -202,6 +228,8 @@ async function previewRecords(page = 1) {
     await loadRecordPage(page);
   } catch (error) {
     if (revision === quickRevision) $("quick-summary").textContent = error.message;
+  } finally {
+    if (revision === quickRevision) $("quick-preview").disabled = false;
   }
 }
 
@@ -240,7 +268,13 @@ function openRecordDialog(record, editing) {
       form.append(label);
       if (record.edited && String(record.values[key] ?? "") !== input.value) {
         const original = node("details");
-        original.append(node("summary", "Imported " + labelText), node("pre", record.values[key] ?? ""));
+        const imported = record.values[key] ?? "";
+        original.append(node("summary", "Imported " + labelText), node("pre", imported),
+          button("Restore imported " + labelText.toLowerCase(), () => {
+            input.value = imported;
+            originalInputs.set(key, {displayed: input.value, exact: imported});
+            input.focus();
+          }));
         form.append(original);
       }
     }
@@ -254,7 +288,7 @@ function openRecordDialog(record, editing) {
         await api(workspacePath() + "quick/records/" + record.row, "PUT", {plan_id: plan.id, values});
         quickPicked.delete(record.row);
         dialog.close();
-        await previewRecords(recordPage.page);
+        await previewRecords(recordPage?.page);
       } catch (error) {
         feedback.textContent = error.message;
       } finally {
@@ -279,18 +313,28 @@ function openRecordDialog(record, editing) {
 $("quick-config").onsubmit = perform(() => previewRecords());
 $("record-refresh").onclick = perform(() => previewRecords(recordPage?.page));
 $("record-source-refresh").onclick = perform(async () => {
+  if (quickBusy || sourceRefreshing) return;
   const plan = quickPlan, path = workspacePath(), control = $("record-source-refresh");
+  sourceRefreshing = true;
+  $("quick-approval").checked = false;
+  updateQuickStart();
   control.disabled = true;
   $("record-feedback").textContent = "Reading the worksheet from Google Sheets…";
   try {
     const data = await api(path + `quick/source/${plan.quick.source_id}/${plan.quick.sheet}/refresh`, "POST");
     if (quickPlan !== plan) return;
     if (data.changed) quickPicked.clear();
-    await previewRecords(recordPage.page);
+    await previewRecords(recordPage?.page);
     $("record-feedback").textContent = data.changed
       ? `${data.changed} physical rows changed. Rows: ${data.rows.join(", ")}${data.changed > data.rows.length ? " (first 100)" : ""}. Review again before approving.`
       : "Worksheet is current.";
-  } finally { control.disabled = false; }
+  } catch (error) {
+    if (plan === quickPlan) $("record-feedback").textContent = error.message;
+  } finally {
+    sourceRefreshing = false;
+    control.disabled = false;
+    updateQuickStart();
+  }
 });
 $("record-scope").onchange = () => {
   $("quick-target").value = $("record-scope").value;
@@ -300,6 +344,9 @@ $("record-scope").onchange = () => {
 $("record-scope-value").oninput = () => {
   $("quick-target-value").value = $("record-scope-value").value;
   invalidateQuick(false);
+};
+$("record-scope-value").onkeydown = event => {
+  if (event.key === "Enter" && !$("quick-preview").disabled) $("quick-config").requestSubmit($("quick-preview"));
 };
 $("record-search").oninput = () => {
   clearTimeout(recordSearchTimer);

@@ -136,17 +136,17 @@
      </div><p>Completed videos download automatically. Already registered sequences and notebooks are skipped. Leave the optional notebook column unassigned to create new notebooks for unregistered records.</p>
     </fieldset>
    </form>
-    <fieldset><legend>7. Preview and manage records</legend>
+    <fieldset id="record-manager"><legend>7. Preview and manage records</legend>
      <div class="grid">
       <label>Record scope<select id="record-scope"><option value="all">All worksheet records</option><option value="eligible">Eligible unprocessed records</option>
        <option value="rows">Specific rows or ranges</option><option value="sequences">Specific sequence numbers</option><option value="selected">Select records in preview</option></select></label>
       <label id="record-scope-label" hidden><span id="record-scope-caption"></span><input id="record-scope-value" maxlength="2000"></label>
      </div>
-     <button class="primary" id="quick-preview" type="submit" form="quick-config">Preview records</button><p id="quick-summary" role="status"></p>
+     <button class="primary" id="quick-preview" type="submit" form="quick-config" disabled>Preview records</button><p id="quick-summary" role="status"></p>
      <div id="quick-results" hidden>
       <div class="toolbar record-filters">
        <label>Search records<input type="search" id="record-search" maxlength="200" placeholder="Topic, sequence or source"></label>
-       <label>Status<select id="record-status"><option value="">All statuses</option><option value="eligible">Eligible</option><option value="invalid">Invalid</option><option value="registered">Registered</option><option value="blocked">Blocked</option><option value="completed">Completed</option></select></label>
+       <label>Status<select id="record-status"><option value="">All statuses</option><option value="eligible">Eligible</option><option value="invalid">Invalid</option><option value="registered">Registered</option><option value="pending">Pending</option><option value="generating">Generating</option><option value="failed">Failed</option><option value="blocked">Blocked</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select></label>
        <label>Rows per page<select id="record-size"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
        <button type="button" id="record-refresh">Refresh records</button><button type="button" id="record-source-refresh" hidden>Refresh from Google Sheets</button>
       </div>
@@ -155,10 +155,13 @@
        <button type="button" id="record-pick-all">Select all eligible in scope</button>
        <button type="button" id="record-clear">Clear selection</button>
       </div>
+      <p id="record-selection-help"></p>
       <p id="record-feedback" role="status"></p>
+      <div id="record-list">
       <div class="table-wrap sheet-wrap desktop-records" tabindex="0" aria-label="Record table"><table><thead><tr><th>Run</th><th>Row</th><th>Sequence</th><th>Topic</th><th>Source URL</th>
        <th>Prompt</th><th>Notebook</th><th>Planned action</th><th>Job status</th><th>Validation</th><th>Expected filename</th><th>Actions</th></tr></thead><tbody id="quick-rows"></tbody></table></div>
       <div id="record-cards" class="mobile-records"></div>
+      </div>
       <div class="toolbar pagination" aria-label="Record pages"><button type="button" id="quick-prev">Previous</button>
        <label>Page<input type="number" id="record-page" min="1" value="1"></label><span id="record-page-total"></span>
        <button type="button" id="quick-next">Next</button></div>
@@ -172,6 +175,8 @@
     <p id="record-start-help"></p>
     <label class="check-label" id="quick-approval-label" hidden><input type="checkbox" id="quick-approval"> I approve live execution for the checked records and authorize their data for the selected Notebook account.</label>
     <button id="quick-start" class="primary" disabled aria-describedby="record-start-help">Start Batch</button>
+    <p id="quick-start-error" class="inline-error" role="alert" hidden></p>
+    <button id="quick-start-recovery" type="button" hidden>Refresh records and review jobs</button>
    </fieldset>
    <dialog id="record-dialog" aria-labelledby="record-dialog-title"><h3 id="record-dialog-title">Record details</h3><div id="record-dialog-content"></div>
     <form method="dialog"><button>Close</button></form></dialog>
@@ -262,17 +267,19 @@
     <p id="preview-summary"></p><ul id="preview-errors"></ul><div id="preview-rows"></div>
     <button id="import-selected" disabled>Import checked records</button>
    </details>
-   <div class="toolbar">
+   <div class="cards" id="job-summary" aria-label="Job status totals"></div><p id="jobs-progress" role="status"></p>
+   <div class="grid job-filters">
     <label>Search <input type="search" id="search"></label>
     <label>Workflow<select id="workflow-filter"><option value="">All workflows</option></select></label><label>Status <select id="status-filter"><option value="">All statuses</option></select></label>
-    <label>From <input type="number" id="first" min="0"></label><label>To <input type="number" id="last" min="0"></label>
+    <label>From sequence <input type="number" id="first" min="0"></label><label>To sequence <input type="number" id="last" min="0"></label>
+   </div>
+   <div class="toolbar">
     <button id="select-pending">Select visible pending</button><button id="select-range">Select visible eligible</button>
     <button id="clear-selection">Clear selection</button>
    </div>
    <div class="toolbar"><button id="start">Start selected batch</button><button data-batch="pause">Pause</button>
     <button data-batch="resume">Resume</button><button class="danger" data-batch="cancel">Cancel safely</button>
     <span id="selection"></span></div>
-   <div class="cards" id="job-summary" aria-label="Job status totals"></div><p id="jobs-progress" role="status"></p>
    <p>Pause holds new work and pauses monitoring at checkpoints. Submitted videos can continue on Google. Restart an eligible job to resume from its saved checkpoint.</p>
    <div class="table-wrap desktop-records"><table><thead><tr><th>Select</th><th>Sequence</th><th>Topic</th><th>Source URL</th><th>Details</th><th>Notebook</th><th>Job status</th><th>Source status</th><th>Generation</th><th>Download</th><th>Output filename</th><th>Error</th></tr></thead><tbody id="job-rows"></tbody></table></div><div id="job-cards" class="mobile-records"></div>
   </section>
@@ -280,7 +287,8 @@
    <button id="open-output">Open folder on Windows host</button><p id="download-note"></p>
    <div class="table-wrap desktop-records"><table><thead><tr><th>Sequence</th><th>Video title</th><th>Filename</th><th>Size (bytes)</th><th>Downloaded</th><th>Validation</th><th>Job</th></tr></thead><tbody id="download-rows"></tbody></table></div><div id="download-cards" class="mobile-records"></div>
    <dialog id="video-dialog" aria-labelledby="video-dialog-title"><h3 id="video-dialog-title">Video preview</h3>
-    <video id="video-preview" controls playsinline preload="metadata"></video><form method="dialog"><button>Close preview</button></form></dialog>
+    <video id="video-preview" controls playsinline preload="metadata"></video>
+    <p id="video-status" role="status"></p><form method="dialog"><button>Close preview</button></form></dialog>
   </section>
   <section id="settings" hidden><h2>Settings</h2>
    <form class="grid" id="settings-form">

@@ -3,7 +3,7 @@ import re
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
+from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from batch_manager import AccountBlocked, JobBlocked
 from browser_worker import CREATE_NAME, NOTEBOOK_LIMIT, SIGN_IN_NAME
@@ -257,12 +257,15 @@ class LiveBrowser:
 async def notebook_context(settings):
     cfg = BrowserConfig(settings["navigation_ms"], settings["sign_in_seconds"])
     profile = cfg.profile_path(settings.get("notebook_profile", DEFAULT_NOTEBOOK_PROFILE))
-    profile.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as playwright:
-        context = await playwright.chromium.launch_persistent_context(
-            profile, channel=settings["browser_channel"], headless=False, chromium_sandbox=True,
-            accept_downloads=True, viewport={"width": 1440, "height": 1000}, timeout=cfg.navigation_ms,
-        )
+        try:
+            profile.mkdir(parents=True, exist_ok=True)
+            context = await playwright.chromium.launch_persistent_context(
+                profile, channel=settings["browser_channel"], headless=False, chromium_sandbox=True,
+                accept_downloads=True, viewport={"width": 1440, "height": 1000}, timeout=cfg.navigation_ms,
+            )
+        except (OSError, PlaywrightError):
+            raise JobBlocked("The selected Notebook browser profile could not open. Close any Chrome window using it and test the profile in Google Connections.") from None
         try:
             yield context
         finally:

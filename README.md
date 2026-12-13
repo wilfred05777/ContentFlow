@@ -66,7 +66,7 @@ Set-Location 'C:\AI-Development\ContentFlow'
 
 Downloads lists completed jobs with validated MP4s that are still present on disk. **Open output folder** opens the selected project's configured folder in File Explorer. For another client, set its directory under `output/` in **Projects** or leave the project field blank to use the dashboard's default output directory with the project prefix appended. Demo runs use the same settings under `data/demo/output/`.
 
-## Run ContentFlow 0.3.1 on Windows
+## Run ContentFlow 0.3.2 on Windows
 
 ```powershell
 Set-Location 'C:\AI-Development\ContentFlow'
@@ -87,7 +87,11 @@ Open http://127.0.0.1:8765/ if Windows does not open the page. **Quick Start →
 
 Rows per page controls display. Batch size groups selected records into batches of up to ten. Concurrency controls how many jobs run together in one batch. If you select 30 records at batch size 10, ContentFlow saves three groups and starts the first. In Jobs, use **Select visible pending** and **Start selected batch** to continue one saved group at a time. Live starts still require approval for the selected Notebook account.
 
-Use **Edit** on an unregistered record to save local inputs or reset them to the imported values. Use **Review job** to see a registered record's state and saved error. **Refresh from Google Sheets** reads the selected worksheet and flags changed physical rows. Where an imported row conflicts with local edits, review the imported and local values before saving or resetting. Pending approved jobs with changed source rows stop at the start check. Their saved inputs remain available in Jobs.
+Jobs in the same project can share a source URL and output folder. Leave existing Notebook URLs blank when those records need new notebooks. If registration fails, the error appears next to **Start Batch** and the selection stays available. See the [0.3.2 acceptance report and Windows restart procedure](docs/V0.3.2-ACCEPTANCE.md).
+
+Selections stay checked as you change pages, filters or screen size. **Select all eligible in scope** includes eligible records hidden by the current search or status filter. Review the selected count and physical rows under **Planned batches** before starting.
+
+Use **Edit** on an unregistered record to save local inputs. Expand an imported field in the editor to restore it, or use **Reset to source values** to reset the row. Use **Review job** to see a registered record's state and saved error. **Refresh from Google Sheets** reads the selected worksheet and flags changed physical rows. Where an imported row conflicts with local edits, review the imported and local values before saving or resetting. Pending approved jobs with changed source rows stop at the start check. Their saved inputs remain available in Jobs.
 
 ### Browser sizes and Android access
 

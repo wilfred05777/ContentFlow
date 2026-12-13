@@ -238,13 +238,15 @@ def execution_preview(config, sheet, project, *, overrides=None):
                 if queues[0] == "queue_video":
                     inputs["source_url"] = inputs["source_url"].strip()
                     TestRecord(project["prefix"], seq, inputs.get("label", ""), inputs["source_url"], inputs["prompt"])
-                if inputs.get("notebook_url") or queues[0] == "queue_download":
+                value = (inputs.get("notebook_url") or "").strip()
+                if value or queues[0] == "queue_download":
                     from notebook_workflow import notebook_url
-                    value = inputs.get("notebook_url", "").strip()
                     canonical = notebook_url(value) if valid_url(value) else None
                     if canonical is None:
                         raise ValueError("Enter a valid NotebookLM notebook URL.")
                     inputs["notebook_url"] = canonical
+                elif "notebook_url" in inputs:
+                    inputs["notebook_url"] = ""
                 seen.add(int(seq))
             except ValueError as error:
                 findings.append(str(error))
