@@ -15,6 +15,7 @@ from batch_manager import AccountBlocked
 from dashboard import create_app
 from demo_workflow import DemoPage, demo_session
 from job_store import DEFAULT_NOTEBOOK_PROFILE
+from execution_binding import record_check
 from test_quick_start import notebook, request, upload_url
 from test_workspace import local_server
 
@@ -99,6 +100,8 @@ def test_live_approval_with_repeated_urls_and_blank_notebooks(tmp_path, monkeypa
 
     app = create_app(tmp_path / "test.db", live=True, session=session)
     with local_server(app) as base:
+        config.BrowserConfig().profile_path(PROFILE).mkdir(parents=True)
+        record_check(app.state.store, PROFILE, "ready", "synthetic@example.com")
         p, route, plan = project_preview(base, size, concurrency)
         store = app.state.store
         store.save_settings({"pacing_seconds": 0})
@@ -120,7 +123,8 @@ def test_live_approval_with_repeated_urls_and_blank_notebooks(tmp_path, monkeypa
         remaining = store.jobs(p)[size:]
         assert all(job["status"] == "pending" and job["notebook_url"] is None for job in remaining)
         for group in result["groups"][1:]:
-            batch = request(base, "batches", {"ids": group, "project_id": p, "live_approval": True, "notebook_profile": PROFILE})
+            batch = request(base, "batches", {"ids": group, "project_id": p, "live_approval": True, "notebook_profile": PROFILE,
+                                              "selection_revision": plan["selection_revision"]})
             wait_for_batch(store, batch["id"])
         assert len(launches) == 10 // size and all(max(peak) == concurrency for peak in launches)
         assert not store.jobs(1)
@@ -215,6 +219,8 @@ def test_capacity_marks_batch_blocked_and_leaves_later_groups_pending(tmp_path, 
 
     app = create_app(tmp_path / "test.db", live=True, session=session)
     with local_server(app) as base:
+        config.BrowserConfig().profile_path(PROFILE).mkdir(parents=True)
+        record_check(app.state.store, PROFILE, "ready", "synthetic@example.com")
         p, route, _ = project_preview(base)
         result = request(base, route, {"rows": ROWS, "live_approval": True, "notebook_profile": PROFILE})
         store = app.state.store

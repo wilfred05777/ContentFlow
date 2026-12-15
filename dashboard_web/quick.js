@@ -11,29 +11,45 @@ let quickBusy = false, sourceRefreshing = false, manualRows = [];
 
 function updateQuickOutputHint() {
   const project = state?.projects.find(item => item.id === projectId);
-  if (project) $("quick-output").placeholder = project.output_dir || state.settings.output_dir + "/" + project.prefix;
+  if (project) $("quick-output").value = project.output_dir || state.settings.output_dir + "/" + project.prefix;
 }
 
 function updateQuickStart() {
   const live = Boolean(state?.live);
   const generating = $("quick-operation").value === "queue_video";
   $("quick-format").textContent = generating ? "Short Video Overview" : "Existing completed Video Overview";
+  const account = executionConnection();
+  const shared = Boolean(quickPlan?.other_projects.length && !$("source-confirm").checked);
+  const stale = !quickPlan?.verified || quickPlan.selection_revision !== account?.selection_revision ||
+    quickPlan.notebook_profile !== account?.selected || quickPlan.verified_account !== account?.verified_account;
+  const blocked = live && (!account?.verified || account.busy || stale || shared);
   $("quick-approval-label").hidden = !live || !quickPicked.size;
+  $("quick-approval").disabled = blocked;
   $("quick-policy").textContent = !live ? "Demo mode. Downloads are synthetic MP4 test fixtures."
-    : "Live mode · " + notebookProfileName() + ". " + (generating
+    : (workspaceMode() ? "Current Chrome workspace" : notebookProfileName()) + ". " + (generating
       ? "Checked jobs may create or resume notebooks, import sources, submit Short videos, and download them."
       : "Checked jobs open existing notebooks and download completed videos.");
   $("quick-start").disabled = quickBusy || sourceRefreshing || !quickPlan || !$("record-list").hasAttribute("data-ready")
-    || !quickPicked.size || active()
-    || Boolean(quickPlan.missing_sequences.length)
-    || (live && (!$("quick-approval").checked || !notebookConnection || notebookConnection.busy
-      || quickPlan?.notebook_profile !== notebookConnection.selected));
+    || !quickPicked.size || active() || Boolean(quickPlan.missing_sequences.length)
+    || quickPlan?.project_id !== projectId || blocked || (live && !$("quick-approval").checked);
+  if (workspaceMode()) {
+    const reason = !account?.verified ? $("workspace-status").textContent :
+      active() ? "Wait for the active batch to finish." :
+      !quickPlan || stale || quickPlan.project_id !== projectId ? "Preview the records again for this verified workspace." :
+      quickPlan.missing_sequences.length ? "Resolve missing sequence numbers." :
+      !quickPicked.size ? "Select eligible records." :
+      shared ? "Confirm the shared spreadsheet belongs to this project." :
+      !$("quick-approval").checked ? "Awaiting approval. Review this plan and check the authorization box." :
+      $("quick-start").disabled ? "Wait for the record preview to finish." : "Ready to start batch.";
+    $("quick-policy").textContent += " " + reason;
+  }
   if (typeof drawExecutionGroups === "function") drawExecutionGroups();
 }
 
 function invalidateQuick(clear = true) {
   quickRevision++;
   quickPlan = null;
+  $("source-confirm").checked = false;
   if (clear) quickPicked.clear();
   $("quick-approval").checked = false;
   $("quick-results").hidden = true;
@@ -49,6 +65,14 @@ function clearQuick() {
   quickSourceRequest++;
   invalidateQuick();
   $("quick-config").reset();
+  $("quick-upload-form").reset();
+  $("source-ownership").textContent = "";
+  $("record-status").value = $("record-search").value = "";
+  $("record-feedback").textContent = "";
+  $("quick-rows").replaceChildren();
+  $("record-cards").replaceChildren();
+  $("record-dialog").close();
+  recordPage = null;
   $("quick-project-form").hidden = true;
   $("quick-operation").value = "queue_video";
   $("quick-source").replaceChildren();
@@ -66,12 +90,16 @@ async function loadQuickSources(reset) {
   setOptions(select, [["", "Choose a spreadsheet"], ...sourceList.map(source => [source.id, source.name])],
     reset ? preset?.source_id || favorite?.id || sourceList[0]?.id : current);
   updateQuickOutputHint();
+  if (reset && !preset) {
+    const project = state.projects.find(p => p.id === projectId);
+    $("quick-size").value = project?.default_batch_size || 1;
+    $("quick-concurrency").value = 1;
+  }
   if (reset || !quickSheets.length || current !== select.value) {
     if (preset) {
       $("quick-operation").value = preset.operation;
       $("quick-size").value = preset.batch_size;
       $("quick-concurrency").value = preset.concurrency;
-      $("quick-output").value = preset.output_dir;
       $("quick-filename").value = preset.filename_template;
     }
     await chooseQuickSource(select.value, preset);
@@ -80,7 +108,9 @@ async function loadQuickSources(reset) {
 
 async function chooseQuickSource(id, preset = null, preferredSheet = null) {
   const select = $("quick-source"), request = ++quickSourceRequest, path = workspacePath();
+  updateQuickOutputHint();
   select.value = id;
+  $("source-ownership").textContent = "";
   quickSheets = [];
   $("quick-sheet").replaceChildren();
   drawQuickWorksheet();
@@ -88,6 +118,9 @@ async function chooseQuickSource(id, preset = null, preferredSheet = null) {
   const data = await api(path + "quick/source/" + select.value);
   if (request !== quickSourceRequest || path !== workspacePath()) return;
   quickSheets = data.worksheets;
+  $("source-ownership").textContent = data.other_projects?.length
+    ? "Also imported in " + data.other_projects.join(", ") + ". Review project ownership before selecting records. Switch projects to use an existing copy, or upload the original in the intended project."
+    : "";
   const saved = preset?.source_id === Number(select.value) && quickSheets[preset.sheet] ? preset : null;
   setOptions($("quick-sheet"), quickSheets.map((sheet, index) => [index, sheet.name]),
     saved?.sheet ?? preferredSheet ?? data.recommended);
@@ -97,6 +130,10 @@ async function chooseQuickSource(id, preset = null, preferredSheet = null) {
 
 function drawQuickWorksheet(preset = null) {
   const sheet = $("quick-sheet").value === "" ? null : quickSheets[Number($("quick-sheet").value)];
+  const saved = sourceList.find(item => item.id === Number($("quick-source").value))?.sheets[Number($("quick-sheet").value)];
+  $("snapshot-info").textContent = !saved ? "Select a saved source or import records. Google Sheets is optional."
+    : "Saved local snapshot" + (saved.refreshed_at ? " · Last refreshed " + saved.refreshed_at :
+      saved.imported_at ? " · Imported " + saved.imported_at : " · Import time unavailable");
   $("quick-header").value = preset?.header ?? sheet?.header ?? 0;
   $("quick-first").value = preset?.start ?? sheet?.start ?? 1;
   $("quick-sequence-start").value = preset?.sequence_start ?? "";
@@ -214,6 +251,10 @@ $("quick-config").oninput = event => {
   if (event.target.id === "quick-size") $("quick-size").onchange();
   invalidateQuick(false);
 };
+$("source-confirm").onchange = () => {
+  $("quick-approval").checked = false;
+  updateQuickStart();
+};
 $("quick-approval").onchange = updateQuickStart;
 $("quick-builder").onclick = () => { draft(quickPlan.config); show("builder"); };
 $("quick-start-recovery").onclick = () => {
@@ -222,6 +263,7 @@ $("quick-start-recovery").onclick = () => {
   $("quick-preview").click();
 };
 $("quick-start").onclick = perform(async () => {
+  if ($("quick-start").disabled) return;
   const path = workspacePath();
   const revision = quickRevision;
   quickBusy = true;
@@ -233,7 +275,7 @@ $("quick-start").onclick = perform(async () => {
     try {
       result = await api(path + "quick/" + quickPlan.id + "/run", "POST", {
         rows: [...quickPicked].sort((a, b) => a - b), live_approval: $("quick-approval").checked,
-        notebook_profile: quickPlan.notebook_profile
+        notebook_profile: quickPlan.notebook_profile, confirm_source: $("source-confirm").checked
       });
     } catch (error) {
       if (revision === quickRevision && path === workspacePath()) {

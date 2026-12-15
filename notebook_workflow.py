@@ -6,9 +6,8 @@ from urllib.parse import urlsplit
 from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from batch_manager import AccountBlocked, JobBlocked
-from browser_worker import CREATE_NAME, NOTEBOOK_LIMIT, SIGN_IN_NAME
+from browser_worker import CREATE_NAME, NOTEBOOK_LIMIT, SIGN_IN_NAME, interface_state
 from config import NOTEBOOK_HOSTS, NOTEBOOK_URL, BrowserConfig
-from job_store import DEFAULT_NOTEBOOK_PROFILE
 from download_manager import artifact_rows, download_video, record_stage
 from video_inspection import DOWNLOAD_LABEL, MENU_LABEL, VIDEO_LABEL, VIDEO_LIMIT
 
@@ -18,6 +17,25 @@ ARTIFACTS = "artifact-library-item, :is(article, [role=article], li, [role=listi
 WEB_SEARCH = re.compile(r"^Search the web for new sources$", re.I)
 VIDEO_FAILED = re.compile(r"generation failed|failed to generate", re.I)
 VIDEO_PENDING = re.compile(r"^(Generating|Processing|In progress|Queued)", re.I)
+
+
+ACCOUNT_NAME = re.compile(r"^Google Account(?:\s|:)", re.I)
+EMAIL_ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+async def visible_account(page, timeout=None):
+    control = page.get_by_role("button", name=ACCOUNT_NAME).or_(
+        page.get_by_role("link", name=ACCOUNT_NAME)).filter(visible=True)
+    if timeout:
+        try:
+            await control.first.wait_for(state="visible", timeout=timeout)
+        except PlaywrightTimeoutError:
+            return None
+    if await control.count() != 1:
+        return None
+    label = await control.get_attribute("aria-label") or await control.get_attribute("title") or ""
+    matches = EMAIL_ADDRESS.findall(label)
+    return matches[0].casefold() if len(matches) == 1 else None
 
 
 def notebook_url(url):
@@ -72,9 +90,20 @@ class NotebookPage:
             raise AccountBlocked("Google access or account restriction is visible.")
         if self.expected_notebook and notebook_identity(self.page.url) != self.expected_notebook:
             raise JobBlocked("The tab left its assigned notebook.")
-        if creating and await self.page.get_by_text(NOTEBOOK_LIMIT).filter(visible=True).count():
+        approved = self.settings.get("verified_account")
+        if approved and urlsplit(self.page.url).scheme != "https":
+            raise AccountBlocked("Notebook identity requires a secure Google page.")
+        if approved:
+            observed = await visible_account(self.page, min(self.timeout, 8000))
+            if not observed or observed != approved.casefold():
+                raise AccountBlocked(
+                    f"Notebook account missing or different. Expected {approved}. "
+                    f"Observed {observed or 'no verifiable email'}. "
+                    "Use Switch Google Account and verify the approved account."
+                )
+        if (creating or approved) and await self.page.get_by_text(NOTEBOOK_LIMIT).filter(visible=True).count():
             raise AccountBlocked("Notebook capacity reached for this account. Review capacity in Gemini Notebook before retrying.")
-        if generating and await self.page.get_by_text(VIDEO_LIMIT).filter(visible=True).count():
+        if (generating or approved) and await self.page.get_by_text(VIDEO_LIMIT).filter(visible=True).count():
             raise AccountBlocked("Video generation quota reached. Wait for the service to restore availability.")
 
     async def prepare_create(self):
@@ -114,6 +143,7 @@ class NotebookPage:
         self.source_field = field
 
     async def submit_source(self):
+        await self.check_account()
         await self.source_field.press("Enter")
 
     async def verify_source(self, url):
@@ -213,6 +243,7 @@ class NotebookPage:
         return None
 
     async def download(self, title, target):
+        await self.check_account()
         current = self.expected_notebook
         if not current or notebook_identity(self.page.url) != current:
             raise JobBlocked("Notebook identity disappeared before download.")
@@ -256,16 +287,21 @@ class LiveBrowser:
 @asynccontextmanager
 async def notebook_context(settings):
     cfg = BrowserConfig(settings["navigation_ms"], settings["sign_in_seconds"])
-    profile = cfg.profile_path(settings.get("notebook_profile", DEFAULT_NOTEBOOK_PROFILE))
+    if not settings.get("notebook_profile"):
+        raise AccountBlocked("Select a dedicated Notebook profile before opening Chrome.")
+    profile = cfg.profile_path(settings["notebook_profile"])
+    if settings.get("verified_account") and not profile.is_dir():
+        raise AccountBlocked("The approved profile is unavailable. Open and verify it again.")
     async with async_playwright() as playwright:
         try:
-            profile.mkdir(parents=True, exist_ok=True)
+            if not settings.get("verified_account"):
+                profile.mkdir(parents=True, exist_ok=True)
             context = await playwright.chromium.launch_persistent_context(
                 profile, channel=settings["browser_channel"], headless=False, chromium_sandbox=True,
                 accept_downloads=True, viewport={"width": 1440, "height": 1000}, timeout=cfg.navigation_ms,
             )
         except (OSError, PlaywrightError):
-            raise JobBlocked("The selected Notebook browser profile could not open. Close any Chrome window using it and test the profile in Google Connections.") from None
+            raise JobBlocked("The selected Notebook browser profile could not open. Close other windows using it and verify the profile in step 3.") from None
         try:
             yield context
         finally:
@@ -274,14 +310,23 @@ async def notebook_context(settings):
 
 @asynccontextmanager
 async def live_session(settings):
+    if not settings.get("verified_account") or not settings.get("notebook_profile"):
+        raise AccountBlocked("Verify the approved Notebook profile before execution.")
     async with notebook_context(settings) as context:
         first = context.pages[0] if context.pages else await context.new_page()
         session_page = NotebookPage(first, settings)
         await session_page.navigate(NOTEBOOK_URL)
-        deadline = asyncio.get_running_loop().time() + settings["sign_in_seconds"]
-        while urlsplit(first.url).hostname == "accounts.google.com":
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AccountBlocked("Manual Google sign-in timed out.")
-            await asyncio.sleep(.5)
+        if not session_page.home.fullmatch(first.url):
+            raise AccountBlocked("Open the dedicated Notebook browser, sign in and verify the account again.")
+        await session_page.check_account()
+        deadline = asyncio.get_running_loop().time() + settings["navigation_ms"] / 1000
+        while True:
+            state = await interface_state(first)
+            if state in {"ready", "authenticated_homepage"}:
+                break
+            if state != "unknown" or asyncio.get_running_loop().time() >= deadline:
+                await session_page.check_account()
+                raise AccountBlocked("Notebook homepage could not be verified. Test the dedicated profile again.")
+            await asyncio.sleep(.25)
         await session_page.check_account()
         yield LiveBrowser(context, settings, first)

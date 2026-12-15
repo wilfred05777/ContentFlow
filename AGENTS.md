@@ -4,12 +4,14 @@ Wilfred owns the project and approves phase transitions. ChatGPT coordinates and
 
 ## Authorization
 
-The consolidated MVP directive authorizes local development and mock testing across all MVP components, including project-local dependency installation. Preserve the dedicated browser profile and existing working tools. Notebook creation, source import, live generation, and the reference video download require explicit approval of the specific operation or selected batch. Google Sheets access requires an authorized OAuth credential. Sheet write-back, notebook deletion, quota circumvention, purchases, subscription changes, and Codex service changes are out of scope. Roadmap descriptions do not grant live authorization.
+The consolidated MVP directive authorizes local development and mock testing across all MVP components, including project-local dependency installation. Preserve the dedicated browser profile and existing working tools. Notebook creation, source import, live generation, and the reference video download require explicit approval of the specific operation or selected batch. Protected Sheets reads require an authorized OAuth credential. Explicit URL validation may read an anonymously accessible Google CSV export. Development tests must mock both paths. Sheet write-back, notebook deletion, quota circumvention, purchases, subscription changes, and Codex service changes are out of scope. Roadmap descriptions do not grant live authorization.
 
 ## Implementation rules for approved phases
 
 - The post-milestone directive authorizes the 0.2 local workspace and mock tests. Keep existing live and demo data separate, back up SQLite before structural changes, and preserve approved execution snapshots. Live external operations still require their applicable authorization.
 
+- Live execution must bind the approved profile ID, observed Google email, project, source records and destination. Verify identity in the dedicated session before external mutations. Never derive it from the dashboard browser, Sheets OAuth or a label. Reject inconsistent legacy plans without modifying their jobs. Project changes and account verification changes invalidate unapproved previews.
+- Keep production identities and snapshots project-scoped. Preserve links to jobs across refresh and profile changes. Back up both databases independently before migrating them. Never infer available quota from local activity.
 - Work locally and incrementally. Use Python, async Playwright, asyncio, SQLite, and pytest as the baseline. Keep dependencies minimal and test each phase against its acceptance criteria.
 - Keep each record's blog URL, sequence, and exact prompt together. Never derive the sequence from a row index. Preserve prompt whitespace and punctuation.
 - Preserve original spreadsheet values separately from local edits. Revalidate edits and refresh conflicts before approving job inputs. Keep record pagination, execution group size and concurrency independent.

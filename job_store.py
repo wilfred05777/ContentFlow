@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from uuid import uuid4
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -84,6 +85,60 @@ CREATE TABLE IF NOT EXISTS project_defaults(
 );
 """
 
+PRODUCTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS production_records(
+ uid TEXT PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES data_sources(id),
+ sheet INTEGER NOT NULL, physical_row INTEGER, job_id INTEGER UNIQUE REFERENCES jobs(id),
+ UNIQUE(source_id,sheet,physical_row)
+);
+CREATE TABLE IF NOT EXISTS worksheet_settings(
+ source_id INTEGER NOT NULL REFERENCES data_sources(id), sheet INTEGER NOT NULL,
+ imported_at TEXT, refreshed_at TEXT, original_url TEXT, mapping TEXT,
+ PRIMARY KEY(source_id,sheet)
+);
+CREATE TABLE IF NOT EXISTS profile_checks(
+ profile TEXT NOT NULL, state TEXT NOT NULL, checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+
+def index_sheet(db, source, index, sheet, url=None, *, legacy=False):
+    stamp = None if legacy else datetime.now(UTC).isoformat()
+    db.execute("""INSERT INTO worksheet_settings VALUES (?,?,?,?,?,NULL)
+                  ON CONFLICT(source_id,sheet) DO UPDATE SET refreshed_at=excluded.refreshed_at""",
+               (source, index, stamp, stamp if url else None, url))
+    db.executemany("INSERT OR IGNORE INTO production_records VALUES (?,?,?,?,NULL)",
+                   ((uuid4().hex, source, index, n) for n in range(1, len(sheet["rows"]) + 1)))
+
+
+def migrate_production(db, path, existing):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='production_records'").fetchone():
+        return
+    if existing:
+        backup = path.with_suffix(".pre-v033.db")
+        if backup.exists():
+            backup = path.with_suffix(f".pre-v033-{uuid4().hex}.db")
+        with closing(sqlite3.connect(backup)) as copy:
+            db.backup(copy)
+            if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("Database backup failed verification.")
+    db.executescript("BEGIN IMMEDIATE;"+SCHEMA+WORKSPACE_SCHEMA+GOOGLE_SCHEMA+PRODUCTION_SCHEMA)
+    for src in db.execute("SELECT id,sheets,link FROM data_sources"):
+        for idx, sheet in enumerate(json.loads(src["sheets"])):
+            index_sheet(db, src["id"], idx, sheet, src["link"], legacy=True)
+    for plan in db.execute("SELECT snapshot FROM execution_plans ORDER BY rowid"):
+        config = json.loads(plan[0]).get("quick")
+        if config:
+            db.execute("UPDATE worksheet_settings SET mapping=? WHERE source_id=? AND sheet=?",
+                       (json.dumps(config), config["source_id"], config["sheet"]))
+    for job in db.execute("""SELECT j.id,j.record_id,e.snapshot FROM jobs j JOIN workflow_jobs w
+                             ON j.id=w.job_id JOIN execution_plans e ON e.id=w.plan_id"""):
+        config = json.loads(job["snapshot"])["config"]
+        db.execute("UPDATE production_records SET job_id=? WHERE source_id=? AND sheet=? AND physical_row=?",
+                   (job["id"], config["source_id"], config["sheet"], job["record_id"]))
+    db.commit()
+
+
 DEFAULT_SETTINGS = dict(batch_size=10, concurrency=10, pacing_seconds=2.0, sign_in_seconds=180,
                         navigation_ms=30000, generation_seconds=1800, output_dir=OUTPUT_DIR.as_posix(),
                         log_level="INFO", browser_channel="chrome", video_format="Short")
@@ -95,7 +150,9 @@ class JobStore:
     def __init__(self, path: Path):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
+        existing = path.exists() and path.stat().st_size > 0
         with self.transaction() as db:
+            migrate_production(db, path, existing)
             db.executescript(SCHEMA + WORKSPACE_SCHEMA + GOOGLE_SCHEMA)
             db.execute("INSERT OR IGNORE INTO projects VALUES (1,?,?,?,?,?,?)",
                        ("Funnel Builders Expert", FBE_PREFIX, FBE_SHEET, "Reels FBE",
@@ -177,7 +234,10 @@ class JobStore:
         return self.rows("SELECT * FROM jobs WHERE id=?", (job_id,))[0]
 
     def record_reference_download(self, *, sequence, notebook_url, title, path):
+        from download_manager import existing_result
         path = checked_output_file(path, live=True)
+        if not title or not notebook_url or existing_result(path) != "video_already_present":
+            raise ValueError("Reference download requires an identified, validated MP4.")
         with self.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             project = db.execute("SELECT id FROM projects WHERE prefix=?", (FBE_PREFIX,)).fetchone()
@@ -273,10 +333,23 @@ class JobStore:
         if checkpoint is not None:
             fields["checkpoint"] = checkpoint
         with self.transaction() as db:
+            if status == "completed":
+                from download_manager import existing_result
+                job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                target = Path(job["output_path"] or "")
+                if (job["status"] != "downloaded" or job["download_status"] != "validated"
+                        or not job["downloaded_at"] or not job["video_title"] or not job["notebook_url"]
+                        or job["video_status"] != "ready" or target.suffix.lower() != ".mp4"
+                        or existing_result(target) != "video_already_present"
+                        or target.stat().st_size != job["file_size"]
+                        or fields.keys() - {"status", "error", "checkpoint"}):
+                    raise ValueError("Completion requires a registered, validated video download.")
             assignments = ", ".join(f"{key}=?" for key in fields)
             db.execute(f"UPDATE jobs SET {assignments},updated_at=CURRENT_TIMESTAMP WHERE id=?", (*fields.values(), job_id))
             batch = db.execute("SELECT batch_id FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
             self._event(db, status, job_id, batch, error)
+            if status == "generation_submitted" and checkpoint == status:
+                self._event(db, "generation_confirmed", job_id, batch)
 
     def batch_status(self, batch, status):
         with self.transaction() as db:

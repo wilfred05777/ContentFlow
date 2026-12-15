@@ -4,10 +4,12 @@ const fields = ["blog_keyword", "blog_url", "sequence", "prompt"];
 const retryable = new Set(["pending", "failed", "blocked", "cancelled"]);
 const selected = new Set();
 let state, projectId = 1, projectEdit = 1, previewInput, refreshVersion = 0;
-let notebookConnection = null;
+let notebookConnection = null, workspaceSession = "", workspaceConnection = null;
+function executionConnection() { return workspaceMode() ? workspaceConnection : notebookConnection; }
+function workspaceMode() { return Boolean(state?.live && !$("use-dedicated").checked); }
 
 function notebookProfileName(id = notebookConnection?.selected) {
-  return notebookConnection?.profiles.find(profile => profile.id === id)?.name || "Original Notebook profile";
+  return notebookConnection?.profiles.find(profile => profile.id === id)?.name || "Unverified profile";
 }
 
 function node(tag, value) {
@@ -18,14 +20,22 @@ function node(tag, value) {
 
 async function api(path, method = "GET", data) {
   const response = await fetch("/api/" + path, {
-    method, headers: {"Content-Type": "application/json", "X-ContentFlow": "dashboard"},
+    method, headers: {"Content-Type": "application/json", "X-ContentFlow": "dashboard",
+      ...(workspaceMode() ? {"X-Workspace": workspaceSession || "unpaired"} : {})},
     body: data == null ? undefined : JSON.stringify(data)
   }).catch(() => { throw new Error("ContentFlow is unavailable. Check that the local Windows dashboard is running."); });
   const result = await response.json();
   if (response.status === 404 && result.detail === "Not Found") {
     throw new Error("Dashboard endpoint unavailable (" + method + " /api/" + path.split("?")[0] + "). Restart ContentFlow and reload.");
   }
-  if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Check the submitted fields.");
+  if (!response.ok) {
+    const issue = Array.isArray(result.detail) ? result.detail[0] : null;
+    const error = new Error(typeof result.detail === "string" ? result.detail :
+      issue?.msg ? (issue.loc?.slice(1).join(".") || "Request") + ": " + issue.msg : "Check the submitted fields.");
+    error.status = response.status;
+    error.issue = issue;
+    throw error;
+  }
   return result;
 }
 
@@ -37,6 +47,7 @@ function perform(action) {
 }
 
 function show(view) {
+  if (view === "production") loadProduction(true);
   const menuWasOpen = $("dashboard-nav").hasAttribute("data-open");
   document.querySelectorAll("main section").forEach(section => section.hidden = section.id !== view);
   (view === "quick" ? $("quick-project-slot") : document.querySelector("main header")).prepend($("project-label"));
@@ -115,7 +126,9 @@ function selectionUI() {
   const groups = new Set(jobs.map(job => job.provenance?.plan_id ?? ""));
   const limit = jobs[0]?.provenance?.batch_size ?? projectBatchSize();
   $("start").disabled = !selected.size || selected.size > limit || groups.size > 1 || active();
-  if (state.live && (!notebookConnection || notebookConnection.busy)) $("start").disabled = true;
+  const connection = executionConnection();
+  if (state.live && (!connection?.verified || connection.busy || (workspaceMode() &&
+      jobs.some(j => j.provenance?.profile !== connection.selected || j.provenance.email !== connection.verified_account)))) $("start").disabled = true;
   if (groups.size > 1) $("selection").textContent += " ? choose jobs from one approved plan";
 }
 
@@ -254,7 +267,7 @@ function render() {
   $("progress").textContent = batchJobs.length ? `${resolved} of ${batchJobs.length} resolved for this project` : "No jobs in the current batch for this project.";
   $("jobs-progress").textContent = $("progress").textContent;
   document.querySelectorAll("[data-batch]").forEach(button => {
-    button.disabled = !projectBatchActive || (button.dataset.batch === "pause" && status === "paused")
+    button.disabled = (workspaceMode() && !workspaceConnection?.controls) || !projectBatchActive || (button.dataset.batch === "pause" && status === "paused")
       || (button.dataset.batch === "resume" && status !== "paused");
   });
   const jobKey = projectId + ":" + JSON.stringify(state.jobs.map(job => [job.id, job.status, job.updated_at, job.error, job.checkpoint, job.output_path]));
@@ -276,7 +289,7 @@ function render() {
     ? (state.live ? "" : "Demo files are synthetic container fixtures.")
     : (state.live ? "No validated videos for this project yet." : "No demo files for this project yet.");
   const downloadKey = projectId + ":" + JSON.stringify([state.downloads, state.unavailable_downloads].map(jobs =>
-    jobs.map(job => [job.id, job.filename, job.file_size, job.downloaded_at])));
+    jobs.map(job => [job.id, job.filename, job.file_size, job.downloaded_at, job.account])));
   if (downloadKey !== downloadRenderKey) {
     downloadRenderKey = downloadKey;
     renderDownloads();
@@ -314,9 +327,9 @@ function renderDownloads() {
     const fileMeta = node("p", bytes + " · ");
     fileMeta.append(timestamp(job.downloaded_at));
     card.append(node("h3", job.video_title), node("p", "Sequence " + job.sequence + " · " + status),
-      node("p", job.filename), fileMeta, fileActions());
+      node("p", job.account), node("p", job.filename), fileMeta, fileActions());
     cards.push(card);
-    return row(job.sequence, job.video_title, job.filename, bytes, timestamp(job.downloaded_at), status, fileActions());
+    return row(job.sequence, job.video_title, job.account, job.filename, bytes, timestamp(job.downloaded_at), status, fileActions());
   }));
   $("download-cards").replaceChildren(...cards);
 }
@@ -345,7 +358,12 @@ function renderEvents() {
 async function refresh() {
   const version = ++refreshVersion;
   const fresh = await api("state?project_id=" + projectId);
-  if (version === refreshVersion) { state = fresh; render(); }
+  if (version === refreshVersion) {
+    const changed = state && JSON.stringify(state.events) !== JSON.stringify(fresh.events);
+    state = fresh;
+    render();
+    if (changed && !$("production").hidden) loadProduction(false, productionPage);
+  }
 }
 
 function fill(form, data) {
@@ -387,9 +405,26 @@ $("open-output").onclick = perform(async () => {
   const result = await api(`projects/${projectId}/open-output`, "POST");
   $("notice").textContent = `Opened ${result.path}`;
 });
+function rememberProject() {
+  try { localStorage.setItem("contentflow.project." + state.live, String(projectId)); }
+  catch { /* Disabled storage does not prevent project selection. */ }
+}
+
 async function switchProject(id) {
   projectId = id; selected.clear(); clearPreview(); clearQuick();
-  await refresh(); projectForm(projectId); await loadWorkspace(true);
+  sourceList = []; savedList = []; workflowKey = workflowVersion = draftPlan = null;
+  $("saved-workflows").replaceChildren();
+  $("start").disabled = true;
+  if (state.live) {
+    await api(`projects/${id}/select`, "POST");
+    await refreshNotebook();
+  }
+  await refresh();
+  if (id !== projectId) return;
+  rememberProject();
+  projectForm(id);
+  await loadWorkspace(true);
+  if (!$("production").hidden) loadProduction(true);
 }
 $("project").onchange = perform(() => switchProject(Number($("project").value)));
 $("new-project").onclick = () => projectForm(null);
@@ -401,7 +436,7 @@ $("project-form").onsubmit = perform(async () => {
   const result = await api("projects" + (projectEdit ? "/" + projectEdit : ""), projectEdit ? "PUT" : "POST", data);
   const changed = projectId !== result.id;
   if (changed) await switchProject(result.id);
-  else { await refresh(); projectForm(projectId); updateQuickOutputHint(); }
+  else { invalidateQuick(); await refresh(); projectForm(projectId); updateQuickOutputHint(); }
   $("notice").textContent = "Project saved.";
 });
 $("settings-form").onsubmit = perform(async () => {
@@ -409,7 +444,7 @@ $("settings-form").onsubmit = perform(async () => {
   for (const key of ["batch_size", "concurrency", "pacing_seconds", "sign_in_seconds", "navigation_ms", "generation_seconds"]) {
     data[key] = Number(data[key]);
   }
-  await api("settings", "PUT", data); await refresh(); $("notice").textContent = "Settings saved.";
+  await api("settings", "PUT", data); invalidateQuick(); await refresh(); updateQuickOutputHint(); $("notice").textContent = "Settings saved.";
 });
 $("import-form").onsubmit = perform(async () => {
   clearPreview();
@@ -456,16 +491,18 @@ for (const [id, predicate] of [["select-pending", job => job.status === "pending
   };
 }
 $("start").onclick = perform(async () => {
+  if (workspaceMode() && !workspaceConnection?.verified) throw new Error($("workspace-status").textContent);
   const currentProject = projectId, ids = [...selected];
   const sequences = state.jobs.filter(job => selected.has(job.id)).map(job => job.sequence).join(", ");
   const downloadOnly = state.jobs.filter(job => selected.has(job.id)).every(job => job.provenance?.action === "queue_download");
   const operation = downloadOnly ? "Open the selected notebooks and download their completed videos."
     : "Create or resume notebooks, import article URLs, submit exact prompts for Short videos, and download completed videos.";
-  const notebookProfile = notebookConnection?.selected;
-  const approved = state.live && window.confirm(`Approve sequences ${sequences} using ${notebookProfileName(notebookProfile)}? ${operation} Confirm that this Notebook account is authorized for the selected client data.`);
+  const connection = executionConnection(), notebookProfile = connection?.selected;
+  const project = state.projects.find(p => p.id === currentProject);
+  const approved = state.live && window.confirm(`Approve ${project.name} (${project.prefix}), sequences ${sequences}, destination ${project.output_dir || state.settings.output_dir + "/" + project.prefix}, using ${workspaceMode() ? "Current Chrome workspace" : notebookProfileName(notebookProfile)} (${connection.verified_account})? ${operation} Confirm that this Notebook account is authorized for the selected client data.`);
   if (state.live && !approved) return;
   await api("batches", "POST", {project_id: currentProject, ids, live_approval: approved,
-    notebook_profile: notebookProfile});
+    notebook_profile: notebookProfile, selection_revision: connection?.selection_revision});
   selected.clear(); await refresh();
 });
 document.querySelectorAll("[data-batch]").forEach(button => button.onclick = perform(async () => {
@@ -473,7 +510,15 @@ document.querySelectorAll("[data-batch]").forEach(button => button.onclick = per
   await api("batches/" + button.dataset.batch, "POST"); await refresh();
 }));
 perform(async () => {
-  await refresh(); projectForm(projectId); fill($("settings-form"), state.settings); show("quick");
+  await refresh();
+  let saved;
+  try { saved = Number(localStorage.getItem("contentflow.project." + state.live)); }
+  catch { /* Use the initial project. */ }
+  if (saved !== projectId && state.projects.some(project => project.id === saved)) {
+    projectId = saved;
+    await refresh();
+  }
+  projectForm(projectId); fill($("settings-form"), state.settings); show("quick");
   await loadWorkspace(true); await refreshGoogle();
   window.setInterval(() => refresh().catch(error => { $("notice").textContent = error.message; }), 1500);
 })();

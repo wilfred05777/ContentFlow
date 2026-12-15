@@ -1,0 +1,47 @@
+"use strict";
+// Only the exact dashboard document can provide a per-page pairing challenge.
+if (location.href === "http://127.0.0.1:8765/" && window === top) {
+  const panel = document.getElementById("workspace-panel");
+  if (panel) {
+    let busy = false, pending = null;
+    async function send(action) {
+      const session = panel.dataset.session;
+      if (!session || !chrome.runtime?.id) return;
+      if (busy) {
+        if (action !== "check") pending = action;
+        return;
+      }
+      busy = true;
+      try {
+        const result = await chrome.runtime.sendMessage({session, action});
+        panel.dataset.bridge = result?.state || "error";
+      } catch {
+        panel.dataset.bridge = "error";
+      } finally {
+        busy = false;
+        const next = pending;
+        pending = null;
+        if (next && panel.dataset.session === session) send(next);
+      }
+    }
+    panel.dataset.bridge = "installed";
+    chrome.runtime.onMessage.addListener((message, sender) => {
+      if (sender.id === chrome.runtime.id && message === "paired") send("check");
+    });
+    panel.addEventListener("click", event => {
+      if (!event.isTrusted || !navigator.userActivation.isActive) return;
+      if (event.target.id === "workspace-open") send("open");
+      if (event.target.id === "workspace-verify") send("verify");
+    });
+    // A backend response alone cannot authorize browser mutations. Arm one
+    // batch from a genuine click in this particular dashboard document.
+    document.addEventListener("click", event => {
+      if (!event.isTrusted || !navigator.userActivation.isActive || !panel.dataset.session ||
+          event.target.disabled || !["quick-start","start"].includes(event.target.id)) return;
+      if (event.target.id === "quick-start" && !document.getElementById("quick-approval")?.checked) return;
+      chrome.runtime.sendMessage({session:panel.dataset.session,action:"authorize"}).catch(() => {});
+    }, true);
+    setInterval(() => send("check"), 4000);
+    send("check");
+  }
+}

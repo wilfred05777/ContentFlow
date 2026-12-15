@@ -1,4 +1,4 @@
-﻿"use strict";
+"use strict";
 
 let sourceList = [], savedList = [], registry, workspaceVersion = 0;
 let sheetPage = 0, sortColumn = 0, reverseSort = false, sheetRequest = 0, sheetData;
@@ -392,14 +392,20 @@ function renderPlan() {
     node("pre", JSON.stringify(entry.inputs, null, 2)), node("pre", JSON.stringify(entry.values, null, 2)),
     entry.findings.join(" "))));
   $("plan-prev").disabled = planPage === 0; $("plan-next").disabled = (planPage + 1) * 50 >= rows.length;
-  $("approve-plan").disabled = plan.actions.some(id => id.startsWith("queue_")) && (plan.invalid.length > 0 || !plan.included.length);
+  $("approve-plan").disabled = plan.actions.some(id => id.startsWith("queue_")) && (workspaceMode() || plan.invalid.length > 0 || !plan.included.length);
 }
 $("plan-prev").onclick = () => { planPage--; renderPlan(); };
 $("plan-next").onclick = () => { planPage++; renderPlan(); };
 $("approve-plan").onclick = perform(async () => {
   const plan = draftPlan, path = workspacePath();
-  if (!plan || !confirm("Approve this local plan and queue its jobs if applicable?")) return;
-  const result = await api(path + "plan/" + plan.id + "/approve", "POST");
+  if (!plan) return;
+  const liveQueue = state.live && plan.actions.some(a => a.startsWith("queue_"));
+  if (liveQueue && workspaceMode()) throw new Error("Use Quick Start to approve a workspace batch.");
+  if (liveQueue && !plan.verified) throw new Error("Verify the Notebook account and preview this workflow again.");
+  const warning = liveQueue && plan.other_projects.length ? " Also saved in " + plan.other_projects.join(", ") + ". Confirm source ownership." : "";
+  if (!confirm(liveQueue ? "Queue " + plan.source + " / " + plan.worksheet + " in " + plan.project_name +
+    " for " + plan.verified_account + " at " + plan.output_dir + "?" + warning : "Approve this local plan and queue its jobs if applicable?")) return;
+  const result = await api(path + "plan/" + plan.id + "/approve?confirm_source=" + Boolean(warning), "POST");
   if (path !== workspacePath() || plan !== draftPlan) return;
   $("notice").textContent = result.audited != null ? result.audited + " rows audited." :
     result.inserted + " jobs added · " + result.duplicates + " already present.";
@@ -516,6 +522,7 @@ function googlePanel(id, useForProject, onImport) {
   const root = $(id);
   root.append($("google-panel-template").content.cloneNode(true));
   const control = key => root.querySelector('[data-google="' + key + '"]');
+  let publicTab = false;
   let connection = {}, discovered = null, imported = null, preferred = "", sequence = 0;
   const spreadsheetBase = value => value.split(/[?#]/)[0].replace(/\/(?:edit\/?)?$/, "");
   for (const [hint, controls] of Object.entries({
@@ -559,7 +566,7 @@ function googlePanel(id, useForProject, onImport) {
     control("test").disabled = !ready;
     control("cancel").hidden = !waiting;
     control("disconnect").disabled = !connection.can_disconnect || waiting || Boolean(working);
-    control("account-help").textContent = waiting ? "Finish sign-in in your system browser or cancel here. If Google shows 403 and the app is in Testing, ask the app owner to add the account as a test user."
+    control("account-help").textContent = waiting ? "Finish Google Sheets sign-in or cancel here. A 403 affects Sheets only. Use Switch Google Account in step 3 for Gemini Notebook."
       : working ? "Account changes are paused until the active batch closes."
       : demo ? "Select Continue with Google for the live-mode restart command."
       : problem ? "Use the Windows account that saved these credentials."
@@ -569,13 +576,13 @@ function googlePanel(id, useForProject, onImport) {
       : !connection.can_disconnect ? "Continue with Google to grant read-only Sheets access."
       : "Switch accounts explicitly or disconnect to revoke Sheets access. Notebook browser sessions are managed separately.";
     const projectReady = !useForProject || projectEdit === projectId;
-    const available = ready && projectReady && hasUrl;
+    const available = !demo && projectReady && hasUrl;
     control("discover").disabled = !available;
     control("tabs").disabled = !available || !discovered;
     control("preview").disabled = control("import").disabled = !available || !discovered || !checked().length;
     control("refresh").disabled = !available || !refreshable;
     control("explore").disabled = control("builder").disabled = !hasImport;
-    const next = !ready ? "Connect your Google account with Sheets read permission to discover, preview, import or refresh."
+    const next = !ready ? "Validate a public worksheet URL or connect for private access."
       : !projectReady ? "Save this project before reading a spreadsheet."
       : !hasUrl ? "Paste a Google Sheets sharing URL to enable discovery."
       : !discovered ? "Discover worksheets to enable selection, preview and import."
@@ -589,11 +596,12 @@ function googlePanel(id, useForProject, onImport) {
 
   function reset(url, preferredName = "", source = null) {
     sequence++;
-    control("url").value = url; preferred = preferredName; discovered = null;
+    control("url").value = url; preferred = preferredName; discovered = null; publicTab = false;
     if (!source && url) {
       source = sourceList.find(item => item.link && spreadsheetBase(item.link) === spreadsheetBase(url));
     }
     imported = source ? {id: source.id, worksheets: source.sheets.map((sheet, index) => ({...sheet, index}))} : null;
+    publicTab = Boolean(source?.sheets.length === 1 && source.sheets[0].public);
     control("tabs-list").replaceChildren(); control("preview-data").replaceChildren();
     control("sheet-status").textContent = imported ? "Data imported · refresh to retrieve changes." :
       useForProject && projectEdit !== projectId ? "Save this project before importing worksheets." : "";
@@ -662,9 +670,10 @@ function googlePanel(id, useForProject, onImport) {
   control("sheet-form").onsubmit = operate(async () => {
     const version = ++sequence, path = workspacePath(), url = control("url").value;
     control("sheet-status").textContent = "Checking spreadsheet access…";
-    const data = await api(path + "google/discover", "POST", {url});
+    const data = await api(path + "google/discover", "POST", {url, public: true});
     if (version !== sequence || path !== workspacePath()) return;
     discovered = url;
+    publicTab = Boolean(data.public);
     const preferredSheet = data.worksheets.find(item => item.sheetId === data.gid) ||
       data.worksheets.find(item => item.title === preferred) ||
       data.worksheets.find(item => item.title.trim().toLowerCase() === "reels fbe") || data.worksheets[0];
@@ -675,13 +684,13 @@ function googlePanel(id, useForProject, onImport) {
       box.onchange = draw;
       label.append(box, document.createTextNode(sheet.title)); return label;
     }));
-    control("sheet-status").textContent = data.name + " · " + data.worksheets.length + " worksheets available";
+    control("sheet-status").textContent = data.name + (publicTab ? " / Public CSV / " : " / Authorized / ") + data.worksheets.length + " worksheets available";
     draw();
   });
   control("preview").onclick = operate(async () => {
     const version = ++sequence, path = workspacePath();
     control("sheet-status").textContent = "Reading preview…";
-    const result = await api(path + "google/preview", "POST", {url: discovered, gids: checked()});
+    const result = await api(path + "google/preview", "POST", {url: discovered, gids: checked(), public: publicTab});
     if (version !== sequence || path !== workspacePath()) return;
     control("preview-data").replaceChildren(...result.worksheets.map(sheet => {
       const wrapper = node("div"); wrapper.className = "table-wrap";
@@ -701,7 +710,7 @@ function googlePanel(id, useForProject, onImport) {
     const gids = refreshing && !selected.length ? imported.worksheets.map(sheet => sheet.gid).filter(gid => gid != null) : selected;
     if (gids.length > 10) throw new Error("Discover worksheets and select up to ten to import or refresh at once.");
     control("sheet-status").textContent = refreshing ? "Refreshing imported data…" : "Importing selected worksheets…";
-    const result = await api(path + "google", "POST", {url, gids, use_for_project: useForProject});
+    const result = await api(path + "google", "POST", {url, gids, public: publicTab, use_for_project: useForProject});
     if (version !== sequence || path !== workspacePath()) return;
     imported = result;
     await loadWorkspace();

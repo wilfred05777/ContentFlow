@@ -81,3 +81,31 @@ def fetch_worksheets(url, gids, connection=None):
 def fetch_worksheet(url, gid, connection=None):
     name, sheets = fetch_worksheets(url, [gid], connection)
     return name, sheets[0]
+
+
+def public_sheet(url, gids=None):
+    """Anonymous, explicitly selected tab. Never attach an OAuth token or browser cookies."""
+    from datasets import MAX_FILE, delimited
+    identity, gid = spreadsheet_identity(url)
+    if gids:
+        if len(gids) != 1 or (gid is not None and gid != gids[0]):
+            raise ValueError("Choose one public worksheet.")
+        gid = gids[0]
+    if gid is None:
+        raise ValueError("Copy the worksheet URL including its gid.")
+    endpoint = f"https://docs.google.com/spreadsheets/d/{identity}/export?format=csv&gid={gid}"
+    try:
+        with urlopen(endpoint, timeout=20) as response:
+            host = urlsplit(response.geturl())
+            if (host.scheme != "https" or not (host.hostname == "docs.google.com" or
+                    (host.hostname or "").endswith(".googleusercontent.com"))
+                    or response.headers.get_content_type() != "text/csv"):
+                raise ValueError("Private or unavailable worksheet. Connect Google Sheets to read it.")
+            raw = response.read(MAX_FILE + 1)
+    except (URLError, TimeoutError):
+        raise ValueError("Public export unavailable. Check access or connect Google Sheets.") from None
+    if len(raw) > MAX_FILE:
+        raise ValueError("Public CSV exceeds the file limit.")
+    sheet = delimited(raw, ".csv")
+    sheet.update(name=f"Worksheet {gid}", gid=gid, public=True)
+    return f"Public spreadsheet {identity[:10]}", [sheet]

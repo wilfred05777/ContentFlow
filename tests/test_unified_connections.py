@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from contextlib import asynccontextmanager
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -50,6 +50,7 @@ def test_continue_reuses_grant_and_cancelled_switch_preserves_it(tmp_path):
     connection.callback(switch, "", "access_denied")
     status = connection.status()
     assert status["state"] == "connected"
+    assert "Google Sheets" in status["message"] and "Notebook" in status["message"]
     assert "403" in status["message"] and "Test users" in status["message"]
     assert connection.access_token() == "existing"
 
@@ -90,6 +91,10 @@ def test_profile_selection_preserves_blocked_jobs_and_pins_live_batch(tmp_path, 
         assert BrowserConfig().profile_path().name == DEFAULT_NOTEBOOK_PROFILE
         assert notebook.selected() == DEFAULT_NOTEBOOK_PROFILE
         notebook.select(key)
+        from execution_binding import record_check
+        for ident in (key, DEFAULT_NOTEBOOK_PROFILE):
+            BrowserConfig().profile_path(ident).mkdir(parents=True)
+            record_check(store, ident, "ready", "synthetic@example.com")
         assert NotebookConnections(JobStore(store.path), manager).selected() == key
         store.save_settings({"batch_size": 5})
         assert notebook.selected() == key

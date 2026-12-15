@@ -1,6 +1,5 @@
-﻿"""Local Notebook profile selection and read-only browser connection checks."""
+"""Local Notebook profile selection and read-only browser connection checks."""
 import asyncio
-import re
 from uuid import uuid4
 
 from playwright.async_api import Error as PlaywrightError
@@ -11,14 +10,16 @@ from batch_manager import AccountBlocked
 from browser_worker import CREATE_NAME, interface_state
 from config import NOTEBOOK_HOSTS, NOTEBOOK_URL
 from job_store import DEFAULT_NOTEBOOK_PROFILE
-from notebook_workflow import NotebookPage, notebook_context
-
-ACCOUNT_NAME = re.compile(r"^Google Account(?:\s|:)", re.I)
-EMAIL_ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-
+from notebook_workflow import NotebookPage, notebook_context, visible_account
+from execution_binding import binding, record_check
 
 class ProfileInput(BaseModel):
     name: str = Field(min_length=1, max_length=60)
+
+
+class AccountSwitch(BaseModel):
+    key: str | None = Field(default=None, min_length=1, max_length=80)
+    name: str | None = Field(default=None, min_length=1, max_length=60)
 
 
 class NotebookConnections:
@@ -65,20 +66,47 @@ class NotebookConnections:
         self.ensure_available()
         if key not in self.profiles():
             raise ValueError("Select a registered Notebook browser profile.")
-        self.store.save_settings({"notebook_profile": key})
+        self.store.save_settings({"notebook_profile": key, "notebook_disconnected": False, "selection_revision": uuid4().hex})
+
+    def disconnect(self):
+        self.ensure_available()
+        record_check(self.store, self.selected(), "untested")
+        self.store.save_settings({"notebook_disconnected": True})
+        self.results.pop(self.selected(), None)
 
     def status(self):
         key = self.selected()
         result = self.results.get(key, {"state": "untested", "message": "Test this profile to check its Notebook session."})
+        info = binding(self.store.settings())
+        if key not in self.results or (info["verification_status"] in {"unavailable", "blocked", "capacity", "quota"}
+                                       and result["state"] != info["verification_status"]):
+            status = info["verification_status"]
+            result = dict(state=status, message="Saved account verified. Execution checks the session again."
+                          if info["verified"] else f"Profile {status}. Open the dedicated browser and verify the account.")
+        if self.store.settings().get("notebook_disconnected"):
+            result = dict(state="disconnected", message="Profile disconnected locally. Reconnect to enable execution. Chrome sign-in is retained.")
         if not self.manager.live:
             result = {"state": "unavailable", "message": "Start ContentFlow in live mode to connect Gemini Notebook."}
-        return {**result, "selected": key, "busy": self.busy(),
-                "profiles": [{"id": ident, "name": label} for ident, label in self.profiles().items()]}
+        saved = self.store.settings().get("notebook_bindings", {})
+        return {**info, **result, "selected": key, "busy": self.busy(),
+                "profiles": [{"id": ident, "name": label, "email": saved.get(ident, {}).get("account")} for ident, label in self.profiles().items()]}
+
+    def switch_account(self, choice):
+        if (choice.key is None) == (choice.name is None):
+            raise ValueError("Select a saved Notebook profile or enter a new label.")
+        key = choice.key if choice.key is not None else self.rename(choice.name)
+        self.select(key)
+        self.start()
 
     def start(self, *, manual=False):
         self.ensure_available()
         settings = self.store.settings()
         key = self.selected()
+        if settings.get("notebook_disconnected"):
+            raise ValueError("Reconnect the selected profile before opening its browser.")
+        if key not in self.profiles():
+            raise ValueError("Select a registered Notebook browser profile.")
+        record_check(self.store, key, "untested")
         settings["notebook_profile"] = key
         self.results[key] = {"state": "checking", "message": "Opening the selected Chrome profile."}
         self.task = asyncio.create_task(self.check(key, settings, manual))
@@ -94,6 +122,15 @@ class NotebookConnections:
         loop = asyncio.get_running_loop()
 
         def report(state, message, account=None):
+            if state in {"ready", "homepage", "capacity", "quota", "blocked", "unverified", "untested"}:
+                saved = record_check(self.store, key, state, account)
+                if saved["state"] == "mismatch":
+                    state, message = "mismatch", "Account mismatch. Sign back into the original account or add a separate profile."
+                elif saved["state"] == "unverified" and not account:
+                    state, message = "unverified", "Account email could not be verified. Check the Google account menu and verify again."
+            if state in {"ready", "homepage", "capacity", "quota", "blocked"} and self.results.get(key, {}).get("state") != state:
+                with self.store.transaction() as db:
+                    db.execute("INSERT INTO profile_checks(profile,state) VALUES (?,?)", (key, state))
             self.results[key] = dict(state=state, message=message, account=account)
 
         try:
@@ -125,16 +162,10 @@ class NotebookConnections:
                         if state in {"ready", "authenticated_homepage", "ambiguous",
                                      "NOTEBOOK_LIMIT_REACHED", "VIDEO_QUOTA_REACHED"}:
                             await notebook.check_account()
-                            account_control = page.get_by_role("button", name=ACCOUNT_NAME).or_(
-                                page.get_by_role("link", name=ACCOUNT_NAME)
-                            ).filter(visible=True)
-                            account = None
-                            if await account_control.count() == 1:
-                                label = (await account_control.get_attribute("aria-label")
-                                         or await account_control.get_attribute("title") or "")
-                                matches = EMAIL_ADDRESS.findall(label)
-                                if len(matches) == 1:
-                                    account = matches[0]
+                            account = await visible_account(page)
+                            if not account and state in {"ready", "authenticated_homepage"}:
+                                await asyncio.sleep(.3)
+                                continue
                             if state == "NOTEBOOK_LIMIT_REACHED":
                                 report("capacity", "Notebook capacity reached for this account. Review capacity in Gemini Notebook.", account)
                                 return
@@ -148,7 +179,12 @@ class NotebookConnections:
                                 if await create.count() == 1 and await create.is_enabled():
                                     report("ready", "Notebook homepage ready. Create is available; capacity was not exercised.", account)
                                     return
-                            report("homepage", "Authenticated homepage found. Create availability could not be verified.", account)
+                            if state == "authenticated_homepage" and account:
+                                report("homepage", "Authenticated homepage. Create availability is unknown.", account)
+                                return
+                            if state == "ambiguous":
+                                report("unverified", "Ambiguous Notebook controls. Verify the account again.")
+                                return
                         elif urlsplit(page.url).hostname in NOTEBOOK_HOSTS:
                             await notebook.check_account()
                     if state != "unknown":

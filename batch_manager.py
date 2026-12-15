@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from download_manager import existing_result
+from execution_binding import binding, check_project, check_binding, record_check
 from job_store import DEFAULT_NOTEBOOK_PROFILE, integrity_detail
 from output_paths import checked_output_file, project_output, workflow_video_path
 
@@ -26,6 +27,8 @@ class BatchManager:
         self.session = session
         self.live = live
         self.task = None
+        self.owner = None
+        self.workspace = lambda: None
         self.batch_id = None
         self.gate = asyncio.Event()
         self.gate.set()
@@ -48,8 +51,14 @@ class BatchManager:
         self.ensure_idle()
         self.before_start()
         settings = self.store.settings()
+        key = self.workspace() if self.live else None
+        if self.live and not key and settings.get("notebook_disconnected"):
+            raise ValueError("Reconnect the selected Notebook profile first.")
         profile = settings.get("notebook_profile", DEFAULT_NOTEBOOK_PROFILE)
-        if self.live and profile != DEFAULT_NOTEBOOK_PROFILE and expected_profile is None:
+        if key:
+            connection, channel = self.require_workspace(key)
+            profile = connection["notebook_profile"]
+        if self.live and expected_profile is None:
             raise ValueError("Explicitly approve the selected Notebook profile for this live batch.")
         if self.live and expected_profile is not None and expected_profile != profile:
             raise ValueError("The Notebook profile changed. Review and approve the batch with the selected profile.")
@@ -58,16 +67,35 @@ class BatchManager:
         if len(set(ids)) != len(ids) or not ids:
             raise ValueError("Select distinct jobs.")
         approved = db.execute(
-            f"""SELECT w.plan_id,e.snapshot FROM workflow_jobs w JOIN execution_plans e ON e.id=w.plan_id
+            f"""SELECT w.plan_id,e.snapshot,e.project_id,e.approved_at FROM workflow_jobs w JOIN execution_plans e ON e.id=w.plan_id
                 JOIN jobs j ON j.id=w.job_id WHERE j.project_id=? AND w.job_id IN ({','.join('?' for _ in ids)})""",
             (project_id, *ids),
         ).fetchall()
+        snapshot = None
+        if key and not approved:
+            raise ValueError("Only jobs approved in this Chrome workspace can run here.")
         if approved:
             if len(approved) != len(ids) or len({item["plan_id"] for item in approved}) != 1:
                 raise ValueError("Select jobs from a single approved plan.")
             snapshot = json.loads(approved[0]["snapshot"])
-            if self.live and snapshot.get("quick_group") and snapshot.get("notebook_profile") != profile:
+            check_project(db, project, settings, snapshot, live=self.live)
+            if self.live and bool(key) != (snapshot.get("browser_mode") == "companion"):
+                raise ValueError("Select the original browser connection for these jobs.")
+            if key:
+                connection, channel = self.require_workspace(key, snapshot, preview=False)
+                settings.update(connection, _channel=channel, _owner=key)
+            if self.live and (approved[0]["project_id"] != project_id or not approved[0]["approved_at"]
+                              or snapshot.get("project_id") != project_id or not snapshot.get("approved_at")
+                              or snapshot.get("verification_status") not in ({"verified"} if key else {"ready", "homepage"})):
+                raise ValueError("Missing verified project or account approval. Preserve this job and review its original plan.")
+            if self.live and snapshot.get("notebook_profile") != profile:
                 raise ValueError("Select the Notebook profile approved for these records.")
+            if self.live and snapshot.get("sheet_hash"):
+                from quick_video import worksheet_revision, record_hash
+                config = snapshot["config"]
+                _, sheet, _, _ = worksheet_revision(db, project_id, config["source_id"], config["sheet"])
+                if record_hash(sheet) != snapshot["sheet_hash"]:
+                    raise ValueError("Approved worksheet changed. Preview again.")
             if snapshot.get("quick_group") and all(record.get("source_hash") for record in snapshot["included"]):
                 from quick_video import record_hash, worksheet_revision
 
@@ -86,13 +114,47 @@ class BatchManager:
             settings["output_dir"] = snapshot["default_output_setting"]
             settings["filename_template"] = snapshot["config"].get("filename_template", "")
             project.update(prefix=snapshot["project_prefix"], output_dir=snapshot["output_setting"])
-        project_output(project, settings, live=self.live)
+        if self.live:
+            if snapshot is None:
+                check_project(db, project, settings, None, live=True)
+            if snapshot is not None:
+                if not key:
+                    check_binding(snapshot, settings, preview=False)
+                bound = {r[0] for r in db.execute(
+                    f"SELECT uid FROM production_records WHERE job_id IN ({','.join('?' for _ in ids)})", ids)}
+                if len(bound) != len(ids) or not bound.issubset(snapshot.get("selected_record_ids", [])):
+                    raise ValueError("The job no longer matches its approved production record. Review the plan.")
+                settings["notebook_profile"] = snapshot["notebook_profile"]
+                settings["verified_account"] = snapshot["verified_account"]
+            else:
+                settings.update(binding(settings, required=True))
+        directory = project_output(project, settings, live=self.live)
+        if self.live:
+            for job_id in ids:
+                job = db.execute("SELECT output_path,sequence FROM jobs WHERE id=? AND project_id=?",
+                                 (job_id, project_id)).fetchone()
+                if job and job["output_path"]:
+                    path = Path(job["output_path"])
+                    if path.parent != directory or not path.name.startswith(f'{job["sequence"]}-{project["prefix"]}-'):
+                        raise ValueError("Saved job output differs from the project. Review the original job.")
         batch = self.store.register_batch(db, project_id, ids, settings["batch_size"],
                                           notebook_profile=profile if self.live else None)
+        if self.live:
+            record_ids = [row[0] for row in db.execute(
+                f"""SELECT COALESCE(r.uid, 'job:' || j.id) FROM jobs j
+                    LEFT JOIN production_records r ON r.job_id=j.id
+                    WHERE j.project_id=? AND j.id IN ({','.join('?' for _ in ids)}) ORDER BY j.id""",
+                (project_id, *ids))]
+            approval = dict(project_id=project_id, prefix=project["prefix"], job_ids=ids, selected_record_ids=record_ids,
+                            output_dir=str(directory), batch_size=settings["batch_size"],
+                            concurrency=settings["concurrency"], approved_at=datetime.now(timezone.utc).isoformat(),
+                            **(connection if key else binding(settings, required=True)))
+            self.store._event(db, "execution_approval", batch=batch, detail=json.dumps(approval))
         return batch, project, ids, settings
 
     def launch(self, batch, project, ids, settings):
         self.batch_id = batch
+        self.owner = settings.get("_owner")
         self.account_block = None
         self.last_action = 0.0
         self.gate.set()
@@ -140,7 +202,11 @@ class BatchManager:
     async def run(self, batch, project, ids, settings):
         limit = asyncio.Semaphore(min(settings["concurrency"], settings["batch_size"]))
         try:
-            async with self.session(settings) as browser:
+            session = self.session
+            if settings.get("browser_mode") == "companion":
+                from companion_execution import companion_session
+                session = companion_session
+            async with session(settings) as browser:
                 async def run_one(job_id):
                     async with limit:
                         await self.gate.wait()
@@ -165,6 +231,8 @@ class BatchManager:
                 async with asyncio.TaskGroup() as group:
                     for job_id in ids:
                         group.create_task(run_one(job_id))
+            if self.account_block and self.live:
+                self.invalidate_account(settings, self.account_block)
             self.store.batch_status(batch, "blocked" if self.account_block else "finished")
         except asyncio.CancelledError:
             self._unfinished(batch, "cancelled", "Cancelled by operator.")
@@ -172,8 +240,19 @@ class BatchManager:
             raise
         except Exception as error:
             detail = str(error) if isinstance(error, JobBlocked) else f"Browser session failed ({type(error).__name__})."
+            if self.live:
+                self.invalidate_account(settings, detail)
             self._unfinished(batch, "blocked", detail)
             self.store.batch_status(batch, "blocked")
+
+    def invalidate_account(self, settings, detail):
+        reason = "capacity" if "capacity" in detail.lower() else "quota" if "quota" in detail.lower() else "blocked"
+        if settings.get("_channel"):
+            channel = settings["_channel"]
+            channel.block = channel.block or reason
+            channel.invalidate("Resolve the restriction and reconnect the browser.")
+        else:
+            record_check(self.store, settings["notebook_profile"], reason)
 
     async def process(self, job_id, project, page, settings):
         job = self.store.job(job_id)

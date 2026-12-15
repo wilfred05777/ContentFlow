@@ -1,4 +1,4 @@
-﻿"""Quick Start adapter for the existing workflow and batch queue."""
+"""Quick Start adapter for the existing workflow and batch queue."""
 import hashlib
 import json
 import re
@@ -110,6 +110,7 @@ class QuickConfig(BaseModel):
 class QuickStart(BaseModel):
     rows: list[int] = Field(min_length=1, max_length=10)
     live_approval: bool = False
+    confirm_source: bool = False
     notebook_profile: str | None = None
 
 
@@ -140,14 +141,10 @@ def worksheet_revision(db, project_id, source_id, sheet_index):
 
 
 def worksheet_jobs(db, project_id, source_id, sheet):
-    jobs = db.execute("""
-        SELECT j.id,j.project_id,j.sequence,j.status,j.error,j.notebook_url,j.record_id
-        FROM jobs j JOIN workflow_jobs w ON w.job_id=j.id JOIN execution_plans e ON e.id=w.plan_id
-        WHERE j.project_id=? AND json_extract(e.snapshot,'$.config.source_id')=?
-          AND json_extract(e.snapshot,'$.config.sheet')=?
-        ORDER BY j.id
-    """, (project_id, source_id, sheet))
-    return {int(job["record_id"]): dict(job) for job in jobs if job["record_id"].isdigit()}
+    jobs = db.execute("""SELECT j.*,r.physical_row FROM production_records r
+                         JOIN jobs j ON j.id=r.job_id WHERE j.project_id=? AND r.source_id=?
+                         AND r.sheet=? AND r.physical_row IS NOT NULL""", (project_id, source_id, sheet))
+    return {job["physical_row"]: dict(job) for job in jobs}
 
 
 def partition_rows(snapshot, rows):
@@ -157,6 +154,20 @@ def partition_rows(snapshot, rows):
     size = snapshot["config"]["batch_size"]
     ordered = sorted(rows)
     return [[records[row] for row in ordered[start:start + size]] for start in range(0, len(ordered), size)]
+
+
+def status_tags(job, kind=""):
+    if not job:
+        return {"unprocessed", "ready" if kind == "eligible" else "manual"}
+    status = job["status"]
+    tags = {status}
+    if status not in {"pending", "completed", "failed", "blocked", "cancelled"}:
+        tags.add("running")
+    if status in {"failed", "blocked"}:
+        tags.add("manual")
+    if job.get("download_status") == "validated" and job.get("downloaded_at") and job.get("file_size"):
+        tags.add("downloaded")
+    return tags
 
 
 def record_page(snapshot, search, status, page, size, eligible_only=False):
@@ -170,7 +181,7 @@ def record_page(snapshot, search, status, page, size, eligible_only=False):
         if eligible_only and kind != "eligible":
             continue
         for record in records:
-            if status and status not in {kind, record.get("job", {}).get("status")}:
+            if status and status != kind and status not in status_tags(record.get("job"), kind):
                 continue
             if query and not any(query in str(value).casefold() for value in (
                     record["row"], *record["inputs"].values(), *record["findings"])):
@@ -189,6 +200,11 @@ def annotate(snapshot, config, store, project_id):
                  if (identity := notebook_identity(job["notebook_url"]))}
     with store.transaction() as db:
         known_rows = worksheet_jobs(db, project_id, config.source_id, config.sheet)
+        identities = {r[0]: r[1] for r in db.execute(
+            "SELECT physical_row,uid FROM production_records WHERE source_id=? AND sheet=?",
+            (config.source_id, config.sheet))}
+    from production import job_details
+    details = job_details(store, project_id)
     parts = [part.strip() for part in config.sequences.split(",") if part.strip()]
     if any(len(part) > 9 for part in parts):
         raise ValueError("Target sequence numbers must contain at most nine digits.")
@@ -199,6 +215,7 @@ def annotate(snapshot, config, store, project_id):
     for group in ("included", "invalid"):
         selected = []
         for record in snapshot[group]:
+            record["uid"] = identities.get(record["row"])
             inputs = record["inputs"]
             raw = inputs.get("sequence", "")
             sequence = int(raw) if re.fullmatch(r"[0-9]{1,9}", raw) else None
@@ -215,7 +232,10 @@ def annotate(snapshot, config, store, project_id):
             if existing or notebook in notebooks:
                 owner = existing or notebooks[notebook]
                 if owner["project_id"] == project_id:
-                    record["job"] = {key: owner[key] for key in ("id", "sequence", "status", "error", "notebook_url")}
+                    record["job"] = {k: details[owner["id"]][k] for k in (
+                        "id", "sequence", "status", "error", "notebook_url", "account", "profile", "expected",
+                        "actual", "download_status", "video_status", "downloaded_at", "file_size")}
+                    record["filename"] = record["job"]["expected"]
                 record["findings"].append("Already downloaded" if owner["status"] == "completed" else
                                           "Existing job registered." if owner["project_id"] == project_id else
                                           "Notebook belongs to another project.")

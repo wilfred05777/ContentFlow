@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from companion import EXTENSION_ORIGIN, REPORT, READ_ONLY, install_companion, workspace
 from batch_manager import BatchManager
 from config import DEMO_DB, LIVE_DB, OUTPUT_DIR, ROOT
 from demo_workflow import demo_session
@@ -25,7 +26,7 @@ from download_manager import is_mp4
 from google_oauth import GoogleConnection
 from job_store import JobStore, integrity_detail
 from notebook_workflow import live_session
-from notebook_connections import NotebookConnections, ProfileInput
+from notebook_connections import AccountSwitch, NotebookConnections, ProfileInput
 from output_paths import checked_output_file, initialize_directories, output_setting, project_output, resolve_output
 from spreadsheet_reader import DEFAULT_COLUMNS, column_index, parse_csv, parse_rows, read_google_rows
 
@@ -75,6 +76,7 @@ class BatchInput(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=10)
     live_approval: bool = False
     notebook_profile: str | None = None
+    selection_revision: str | None = None
 
 
 def validated_download(job, *, live):
@@ -121,12 +123,11 @@ def create_app(db_path: Path, *, live=False, session=None):
             notebook = NotebookConnections(store, manager)
             application.state.notebook = notebook
 
-            def check_connections():
-                notebook.ensure_closed()
-                if application.state.google.authorization_in_progress():
-                    raise ValueError("Finish or cancel Google Sheets sign-in before starting the batch.")
-
-            manager.before_start = check_connections
+            # Sheets consent can remain pending after a provider-side 403.
+            # Local execution depends only on the dedicated Notebook session.
+            manager.before_start = notebook.ensure_closed
+            manager.workspace = workspace.get
+            manager.require_workspace = application.state.require_workspace
             try:
                 yield
             finally:
@@ -137,6 +138,7 @@ def create_app(db_path: Path, *, live=False, session=None):
                         await manager.task
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.workspace_binding = install_companion(app, live)
     previews = {}
     app.state.google = GoogleConnection(db_path.with_name("google-oauth.dpapi"), live)
 
@@ -146,11 +148,26 @@ def create_app(db_path: Path, *, live=False, session=None):
         if not re.fullmatch(r"(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?", host):
             return JSONResponse({"detail": "Local host required."}, status_code=403)
         origin = request.headers.get("origin")
+        if request.url.path == REPORT:
+            if (origin != EXTENSION_ORIGIN or request.method != "POST" or host != "127.0.0.1:8765"
+                    or request.headers.get("x-contentflow") != "companion"):
+                return JSONResponse({"detail": "Paired extension required."}, status_code=403)
+            return await call_next(request)
         if origin and origin != f"http://{host}":
             return JSONResponse({"detail": "Cross-origin access rejected."}, status_code=403)
         if request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("x-contentflow") != "dashboard":
             return JSONResponse({"detail": "Dashboard request header required."}, status_code=403)
-        response = await call_next(request)
+        key = request.headers.get("x-workspace") if live else None
+        if key and request.method == "POST":
+            if request.url.path.startswith("/api/notebook/"):
+                return JSONResponse({"detail": "Select Advanced Tools to manage dedicated profiles."}, status_code=403)
+            if request.url.path.startswith("/api/batches") and not app.state.workspace_binding(key)["verified"]:
+                return JSONResponse({"detail": READ_ONLY}, status_code=403)
+        token = workspace.set(key)
+        try:
+            response = await call_next(request)
+        finally:
+            workspace.reset(token)
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -179,10 +196,11 @@ def create_app(db_path: Path, *, live=False, session=None):
         jobs = store.jobs(project_id)
         events = store.rows(
             """SELECT events.* FROM events LEFT JOIN jobs ON jobs.id=events.job_id
-               WHERE (jobs.project_id=? OR events.job_id IS NULL) AND events.status<>'notebook_profile'
+               WHERE (jobs.project_id=? OR events.job_id IS NULL) AND events.status NOT IN ('notebook_profile','execution_approval')
                ORDER BY events.id DESC LIMIT 120""", (project_id,),
         )
         settings = store.settings()
+        settings.pop("notebook_bindings", None)
         metrics = {key: store.rows(query, args)[0]["n"] for key, query, args in (
             ("projects", "SELECT COUNT(*) n FROM projects", ()),
             ("sources", "SELECT COUNT(*) n FROM data_sources WHERE project_id=?", (project_id,)),
@@ -191,15 +209,23 @@ def create_app(db_path: Path, *, live=False, session=None):
         provenance = store.rows("""SELECT w.job_id,w.action,w.record,e.id plan_id,
                            json_extract(e.snapshot,'$.source') source,json_extract(e.snapshot,'$.worksheet') worksheet,
                            json_extract(e.snapshot,'$.config.name') workflow,json_extract(e.snapshot,'$.version') version,
-                           json_extract(e.snapshot,'$.config.batch_size') batch_size
+                           json_extract(e.snapshot,'$.config.batch_size') batch_size,
+                           json_extract(e.snapshot,'$.notebook_profile') profile, json_extract(e.snapshot,'$.verified_account') email
                            FROM workflow_jobs w JOIN execution_plans e ON e.id=w.plan_id WHERE e.project_id=?""", (project_id,))
         by_job = {entry["job_id"]: entry for entry in provenance}
         for job in jobs:
             if job["id"] in by_job:
                 job["provenance"] = by_job[job["id"]]
+        profiles = {row["batch_id"]: row["detail"] for row in store.rows(
+            "SELECT batch_id,detail FROM events WHERE status='notebook_profile'")}
         downloads = []
         unavailable = []
         for job in jobs:
+            profile = profiles.get(job["batch_id"], "contentflow")
+            if ((job.get("provenance") or {}).get("profile") or "").startswith("workspace-"):
+                job["account"] = job["provenance"]["email"]
+            else:
+                job["account"] = settings.get("notebook_profiles", {}).get(profile, "Original Notebook profile")
             path = validated_download(job, live=live)
             if path is not None:
                 downloads.append({**job, "filename": path.name})
@@ -212,6 +238,15 @@ def create_app(db_path: Path, *, live=False, session=None):
                     events=events,
                     project_batch=next(iter(project_batch), None),
                     batch=next(iter(store.rows("SELECT * FROM batches ORDER BY id DESC LIMIT 1")), None))
+
+    @app.post("/api/projects/{project_id}/select")
+    async def select_project(project_id: int):
+        app.state.store.project(project_id)
+        if live and workspace.get():
+            app.state.change_workspace_project(workspace.get())
+        elif live:
+            app.state.store.save_settings({"selection_revision": uuid4().hex})
+        return {"id": project_id}
 
     @app.post("/api/projects")
     @app.put("/api/projects/{project_id}")
@@ -289,6 +324,9 @@ def create_app(db_path: Path, *, live=False, session=None):
     async def start_batch(data: BatchInput):
         if live and not data.live_approval:
             raise HTTPException(403, "Explicit approval for the selected live batch is required.")
+        selection = app.state.require_workspace(workspace.get())[0] if workspace.get() else app.state.store.settings()
+        if live and (not data.selection_revision or data.selection_revision != selection.get("selection_revision")):
+            raise ValueError("Notebook verification changed. Review the account and approve the batch again.")
         return {"id": app.state.manager.start(data.project_id, data.ids, expected_profile=data.notebook_profile)}
 
     @app.get("/api/notebook/status")
@@ -309,9 +347,16 @@ def create_app(db_path: Path, *, live=False, session=None):
         app.state.notebook.select(key)
         return app.state.notebook.status()
 
+    @app.post("/api/notebook/switch-account")
+    async def switch_account(choice: AccountSwitch):
+        app.state.notebook.switch_account(choice)
+        return app.state.notebook.status()
+
     @app.post("/api/notebook/{action}")
-    async def notebook_action(action: Literal["test", "open", "close"]):
-        if action == "close":
+    async def notebook_action(action: Literal["test", "verify", "open", "close", "disconnect"]):
+        if action == "disconnect":
+            app.state.notebook.disconnect()
+        elif action == "close":
             await app.state.notebook.stop()
         else:
             app.state.notebook.start(manual=action == "open")
@@ -319,6 +364,8 @@ def create_app(db_path: Path, *, live=False, session=None):
 
     @app.post("/api/batches/{action}")
     async def batch_action(action: Literal["pause", "resume", "cancel"]):
+        if live and app.state.manager.owner != workspace.get():
+            raise HTTPException(403, "Control the batch from its original dashboard.")
         app.state.manager.control(action)
         return {"status": action}
 

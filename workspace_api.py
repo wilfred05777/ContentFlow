@@ -1,5 +1,8 @@
 """Dashboard endpoints for project-scoped data and workflow versions."""
 import hashlib
+from companion import READ_ONLY, workspace
+from datetime import UTC, datetime
+from execution_binding import binding, check_binding, check_project
 import unicodedata
 import json
 import logging
@@ -14,7 +17,9 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from datasets import MAX_FILE, bounds, cell, letter, read_upload, selected_cells
-from job_store import DEFAULT_NOTEBOOK_PROFILE, integrity_detail
+from job_store import DEFAULT_NOTEBOOK_PROFILE, integrity_detail, index_sheet
+from production import ledger, activity, production_csv, reconcile
+from sheets_source import public_sheet
 from notebook_workflow import notebook_identity
 from quick_video import (QuickConfig, QuickStart, RecordEdit, RecordSelection, annotate,
                          partition_rows, profile, record_hash, record_page, worksheet_jobs, worksheet_revision)
@@ -22,6 +27,13 @@ from sheets_source import discover, fetch_worksheets, spreadsheet_identity
 from workflows import ACTIONS, OPERATORS, TEMPLATES, Workflow, execution_preview, suggest
 
 LOGGER = logging.getLogger("contentflow.registration")
+
+
+def matching_projects(db, source_id, project_id):
+    return [row[0] for row in db.execute("""
+        SELECT p.name FROM data_sources s JOIN projects p ON p.id=s.project_id
+        WHERE s.fingerprint=(SELECT fingerprint FROM data_sources WHERE id=? AND project_id=?)
+          AND s.project_id<>? ORDER BY p.id""", (source_id, project_id, project_id))]
 
 
 def queue_index(db, project_id, snapshot):
@@ -74,6 +86,10 @@ def enqueue(db, project_id, plan_id, snapshot, *, job_ids=None, index=None):
             raise HTTPException(409, f"Row {record['row']}, sequence {data['sequence']}. {detail}") from None
         db.execute("INSERT INTO workflow_jobs VALUES (?,?,?,?)",
                    (cursor.lastrowid, plan_id, queue, json.dumps(record)))
+        config = snapshot["config"]
+        db.execute("""UPDATE production_records SET job_id=? WHERE source_id=? AND sheet=?
+                      AND physical_row=? AND job_id IS NULL""",
+                   (cursor.lastrowid, config["source_id"], config["sheet"], record["row"]))
         if job_ids is not None:
             job_ids.append(cursor.lastrowid)
         if identity:
@@ -93,6 +109,7 @@ class GoogleSource(BaseModel):
     gid: int | None = Field(default=None, ge=0)
     gids: list[int] = Field(default_factory=list, max_length=10)
     use_for_project: bool = False
+    public: bool = False
 
 
 def counts(sheet, start=None):
@@ -128,6 +145,7 @@ def register_google(store, project_id, url, name, sheets, *, use_for_project=Fal
                     source_id = source_id or source["id"]
                     for sheet in json.loads(source["sheets"]):
                         existing[sheet["gid"]] = sheet
+        previous = existing.copy()
         chosen = [sheet["gid"] for sheet in sheets]
         for sheet in sheets:
             existing[sheet["gid"]] = sheet
@@ -142,6 +160,13 @@ def register_google(store, project_id, url, name, sheets, *, use_for_project=Fal
         else:
             db.execute("UPDATE data_sources SET name=?,sheets=?,link=? WHERE id=?",
                        (name, payload, canonical, source_id))
+        for sheet in sheets:
+            idx = list(existing).index(sheet["gid"])
+            old = previous.get(sheet["gid"])
+            if old:
+                reconcile(db, source_id, idx, old, sheet, url)
+            else:
+                index_sheet(db, source_id, idx, sheet, url)
         db.execute("""INSERT INTO google_sources(project_id,spreadsheet_id,source_id) VALUES (?,?,?)
                       ON CONFLICT(project_id,spreadsheet_id) DO UPDATE SET refreshed_at=CURRENT_TIMESTAMP""",
                    (project_id, identity, source_id))
@@ -164,6 +189,26 @@ class GoogleConsent(BaseModel):
 def attach(app):
     def store():
         return app.state.store
+
+    @app.get("/api/workspace/{project_id}/production")
+    def production(project_id: int, worksheet: str = "", account: str = "", day: str = "",
+                   batch: str = "", status: str = "", export: bool = False, page: int = 1):
+        rows = list(ledger(store(), project_id))
+        selected = [r for r in rows if (not worksheet or r["worksheet"] == worksheet)
+                    and (not account or r.get("profile") == account)
+                    and (not day or (r.get("downloaded_at") or r.get("updated_at") or "")[:10] == day)
+                    and (not batch or str(r.get("batch_id")) == batch)
+                    and (not status or status in r["tags"] or status == r["status"])]
+        if export:
+            return Response(production_csv(selected), media_type="text/csv",
+                            headers={"Content-Disposition": "attachment; filename=production.csv"})
+        counts = {k: sum(k in r["tags"] for r in selected) for k in
+                  ("ready", "pending", "running", "generating", "downloaded", "completed", "failed", "blocked")}
+        pages = max(1, (len(selected)+49)//50)
+        page = min(pages, max(1, page))
+        return dict(counts=dict(total=len(selected), **counts), rows=selected[(page-1)*50:page*50],
+                    worksheets=sorted({r["worksheet"] for r in rows}), page=page, pages=pages,
+                    statuses=sorted({r["status"] for r in rows}), activity=activity(store(), day))
 
     def dataset(project_id, source_id, index):
         rows = store().rows("SELECT name,sheets FROM data_sources WHERE project_id=? AND id=?", (project_id, source_id))
@@ -238,21 +283,34 @@ def attach(app):
                         continue
                 except ValueError:
                     pass
+            times = {r["sheet"]: r for r in store().rows(
+                "SELECT sheet,imported_at,refreshed_at FROM worksheet_settings WHERE source_id=?", (row["id"],))}
             visible.append({**row, "sheets": [{**{key: sheet[key] for key in ("name", "width", "header", "start")},
-                                            "gid": sheet.get("gid"), "summary": counts(sheet)}
-                                           for sheet in json.loads(row["sheets"])]})
+                                            "gid": sheet.get("gid"), "public": sheet.get("public", False), "summary": counts(sheet), **times.get(i, {})}
+                                           for i, sheet in enumerate(json.loads(row["sheets"]))]})
         return visible
 
     @app.post("/api/workspace/{project_id}/google/discover")
     def google_discover(project_id: int, data: GoogleSource):
         store().project(project_id)
         app.state.google.require_live()
+        if data.public:
+            try:
+                name, sheets = public_sheet(data.url)
+                tab = sheets[0]
+                return dict(name=name, gid=tab["gid"], public=True,
+                            worksheets=[dict(sheetId=tab["gid"], title=tab["name"])])
+            except ValueError:
+                if not app.state.google.status().get("read"):
+                    raise ValueError("Public CSV unavailable. Check the worksheet URL and gid, or connect Google Sheets for private access.") from None
         name, gid, tabs = discover(data.url, app.state.google)
         return dict(name=name, gid=gid, worksheets=tabs)
 
     def read_google(project_id, data):
         store().project(project_id)
         app.state.google.require_live()
+        if data.public:
+            return public_sheet(data.url, data.gids)
         return fetch_worksheets(data.url, data.gids or ([data.gid] if data.gid is not None else []), app.state.google)
 
     @app.post("/api/workspace/{project_id}/google/preview")
@@ -294,6 +352,9 @@ def attach(app):
                 )
                 saved = db.execute("SELECT id FROM data_sources WHERE project_id=? AND fingerprint=?",
                                    (project_id, fingerprint)).fetchone()
+                if cursor.rowcount:
+                    for idx, sheet in enumerate(sheets):
+                        index_sheet(db, saved["id"], idx, sheet)
                 return dict(id=saved["id"], duplicate=not cursor.rowcount)
 
         try:
@@ -397,7 +458,20 @@ def attach(app):
                                  (project_id, workflow, version))
             if saved and json.loads(saved[0]["config"]) == data.model_dump():
                 snapshot.update(workflow=workflow, version=version)
-        snapshot.update(source=name, id=uuid4().hex)
+        snapshot.update(source=name, id=uuid4().hex, project_id=project_id, project_name=project["name"])
+        if app.state.manager.live:
+            key = workspace.get()
+            snapshot.update(app.state.workspace_binding(key) if key else binding(settings))
+        with store().transaction() as db:
+            if any(action.startswith("queue_") for action in snapshot["actions"]):
+                check_project(db, project, settings, snapshot, live=app.state.manager.live)
+            snapshot["other_projects"] = matching_projects(db, data.source_id, project_id)
+            if quick is None:
+                identities = dict(db.execute("SELECT physical_row,uid FROM production_records WHERE source_id=? AND sheet=?",
+                                             (data.source_id, data.sheet)))
+                for item in snapshot["included"]:
+                    item["uid"] = identities.get(item["row"])
+                snapshot["sheet_hash"] = record_hash(sheet)
         if quick is not None:
             snapshot["revision"] = revision
             for record in snapshot["included"] + snapshot["invalid"]:
@@ -413,12 +487,14 @@ def attach(app):
                 row = record["row"]
                 record["source_hash"] = record_hash([sheet["rows"][row - 1], changed.get(row)])
             snapshot["override_conflicts"] = len(set(changed) - applied.keys())
-            if app.state.manager.live:
-                snapshot["notebook_profile"] = app.state.notebook.selected()
+
         encoded = json.dumps(snapshot)
         if len(encoded) > 20_000_000:
             raise ValueError("Plan exceeds 20 MB. Select fewer records.")
         with store().transaction() as db:
+            if quick:
+                db.execute("UPDATE worksheet_settings SET mapping=? WHERE source_id=? AND sheet=?",
+                           (quick.model_dump_json(), quick.source_id, quick.sheet))
             db.execute("DELETE FROM execution_plans WHERE approved_at IS NULL AND rowid NOT IN "
                        "(SELECT rowid FROM execution_plans WHERE approved_at IS NULL ORDER BY rowid DESC LIMIT 19)")
             db.execute("INSERT INTO execution_plans(id,project_id,snapshot) VALUES (?,?,?)",
@@ -427,10 +503,18 @@ def attach(app):
 
     @app.get("/api/workspace/{project_id}/quick/preset")
     def quick_preset(project_id: int):
-        store().project(project_id)
+        project = store().project(project_id)
         entries = store().rows("""SELECT snapshot FROM execution_plans WHERE project_id=? AND approved_at IS NOT NULL
                                   AND json_type(snapshot,'$.quick')='object' ORDER BY rowid DESC LIMIT 1""", (project_id,))
-        return json.loads(entries[0]["snapshot"])["quick"] if entries else None
+        if entries:
+            saved = json.loads(entries[0]["snapshot"])
+            try:
+                with store().transaction() as db:
+                    check_project(db, project, store().settings(), saved, live=app.state.manager.live)
+            except ValueError:
+                return None
+            return saved["quick"]
+        return None
 
     @app.get("/api/workspace/{project_id}/quick/source/{source_id}")
     def quick_source(project_id: int, source_id: int):
@@ -439,14 +523,19 @@ def attach(app):
             raise ValueError("Select a source in this project.")
         profiles = [profile(sheet) for sheet in json.loads(rows[0]["sheets"])]
         recommended = next((index for index, sheet in enumerate(profiles) if sheet["fbe"]), 0)
-        return {"worksheets": profiles, "recommended": recommended}
+        with store().transaction() as db:
+            others = matching_projects(db, source_id, project_id)
+        return {"worksheets": profiles, "recommended": recommended, "other_projects": others}
 
     @app.post("/api/workspace/{project_id}/quick/preview")
     def quick_preview(project_id: int, data: QuickConfig, paged: bool = False):
         _, sheet = dataset(project_id, data.source_id, data.sheet)
         snapshot = prepare_plan(project_id, data.workflow(profile(sheet)), quick=data)
-        return {key: value for key, value in snapshot.items()
-                if key not in {"included", "invalid", "skipped"}} if paged else snapshot
+        if paged:
+            summary = {key: value for key, value in snapshot.items() if key not in {"included", "invalid", "skipped"}}
+            summary["sequences_by_row"] = {r["row"]: r["inputs"]["sequence"] for r in snapshot["included"]}
+            return summary
+        return snapshot
 
     def get_quick_plan(db, project_id, plan_id):
         plan = db.execute("SELECT * FROM execution_plans WHERE project_id=? AND id=?",
@@ -517,7 +606,10 @@ def attach(app):
         if not entries or old.get("gid") is None:
             raise ValueError("Choose an imported Google worksheet to refresh.")
         url = entries[0]["link"]
-        name, sheets = fetch_worksheets(url, [old["gid"]], app.state.google)
+        if old.get("public"):
+            name, sheets = public_sheet(url, [old["gid"]])
+        else:
+            name, sheets = fetch_worksheets(url, [old["gid"]], app.state.google)
         current, = sheets
         changed = [row for row, (before, after) in enumerate(zip_longest(old["rows"], current["rows"]), 1)
                    if before != after]
@@ -540,6 +632,9 @@ def attach(app):
         with store().transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             plan, snapshot = get_quick_plan(db, project_id, plan_id)
+            if manager.live and (workspace.get() or snapshot.get("browser_mode") == "companion"):
+                current, _ = app.state.require_workspace(workspace.get(), snapshot)
+                profile = current["notebook_profile"]
             if manager.live and (snapshot.get("notebook_profile") != profile or
                                  (profile != DEFAULT_NOTEBOOK_PROFILE and data.notebook_profile != profile) or
                                  (data.notebook_profile is not None and data.notebook_profile != profile)):
@@ -555,6 +650,19 @@ def attach(app):
             else:
                 check_revision(db, project_id, snapshot)
                 groups = partition_rows(snapshot, data.rows)
+                settings = store().settings()
+                check_project(db, store().project(project_id), settings, snapshot, live=manager.live)
+                if manager.live:
+                    if data.notebook_profile != profile:
+                        raise ValueError("Explicitly approve the selected Notebook profile.")
+                    if not workspace.get():
+                        check_binding(snapshot, settings, preview=True)
+                    if matching_projects(db, snapshot["config"]["source_id"], project_id) != snapshot["other_projects"]:
+                        raise ValueError("Spreadsheet ownership changed. Preview again.")
+                    if snapshot.get("other_projects") and not data.confirm_source:
+                        raise ValueError("This spreadsheet is also saved in another project. Confirm the intended project.")
+                    snapshot["source_confirmed"] = data.confirm_source
+                    snapshot["approved_at"] = datetime.now(UTC).isoformat()
                 if not multiple and len(groups) != 1:
                     raise ValueError("Select rows within the configured batch size.")
                 batches = []
@@ -563,6 +671,9 @@ def attach(app):
                 for index, records in enumerate(groups):
                     group_id = plan_id if not index else uuid4().hex
                     group = {**base, "id": group_id, "included": records, "quick_group": index + 1}
+                    group["selected_record_ids"] = [r["uid"] for r in records]
+                    if not all(group["selected_record_ids"]):
+                        raise ValueError("Missing production record identity. Refresh and preview again.")
                     if index:
                         db.execute("""INSERT INTO execution_plans(id,project_id,snapshot,approved_at)
                                       VALUES (?,?,?,CURRENT_TIMESTAMP)""",
@@ -583,7 +694,7 @@ def attach(app):
         return result
 
     @app.post("/api/workspace/{project_id}/plan/{plan_id}/approve")
-    def approve(project_id: int, plan_id: str):
+    def approve(project_id: int, plan_id: str, confirm_source: bool = False):
         with store().transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             plan = db.execute("SELECT * FROM execution_plans WHERE project_id=? AND id=?", (project_id, plan_id)).fetchone()
@@ -597,6 +708,22 @@ def attach(app):
             if any(action.startswith("queue_") for action in snapshot["actions"]) and (
                     snapshot["invalid"] or not snapshot["included"]):
                 raise ValueError("Resolve invalid inputs and include at least one record.")
+            if app.state.manager.live and any(a.startswith("queue_") for a in snapshot["actions"]):
+                if workspace.get() or snapshot.get("browser_mode") == "companion":
+                    raise HTTPException(403, READ_ONLY)
+                settings = store().settings()
+                check_project(db, store().project(project_id), settings, snapshot, live=True)
+                check_binding(snapshot, settings, preview=True)
+                if matching_projects(db, snapshot["config"]["source_id"], project_id) != snapshot["other_projects"]:
+                    raise ValueError("Spreadsheet ownership changed. Preview again.")
+                if snapshot.get("other_projects") and not confirm_source:
+                    raise ValueError("Review and confirm this shared source before queueing.")
+                snapshot["source_confirmed"] = confirm_source
+                snapshot["approved_at"] = datetime.now(UTC).isoformat()
+                snapshot["selected_record_ids"] = [r["uid"] for r in snapshot["included"]]
+                if not all(snapshot["selected_record_ids"]):
+                    raise ValueError("Missing production identity. Preview again.")
+                db.execute("UPDATE execution_plans SET snapshot=? WHERE id=?", (json.dumps(snapshot), plan_id))
             result = enqueue(db, project_id, plan_id, snapshot)
             db.execute("UPDATE execution_plans SET approved_at=CURRENT_TIMESTAMP,result=? WHERE id=?",
                        (json.dumps(result), plan_id))

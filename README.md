@@ -66,7 +66,33 @@ Set-Location 'C:\AI-Development\ContentFlow'
 
 Downloads lists completed jobs with validated MP4s that are still present on disk. **Open output folder** opens the selected project's configured folder in File Explorer. For another client, set its directory under `output/` in **Projects** or leave the project field blank to use the dashboard's default output directory with the project prefix appended. Demo runs use the same settings under `data/demo/output/`.
 
-## Run ContentFlow 0.3.2 on Windows
+## Run ContentFlow 0.3.6 on Windows
+
+Quick Start step 3 defaults to **Current Chrome workspace**. Companion 0.3.6.1 supports approved production through separate job tabs in that same Chrome window. It requires the updated backend, downloads permission and a verified matching account. A missing extension, a mismatch or a disconnected session cannot select the original dedicated browser.
+
+After stopping the previous dashboard with Ctrl+C, run the backend without opening the default browser.
+
+~~~powershell
+Set-Location 'C:\AI-Development\ContentFlow'
+.\.venv\Scripts\python.exe .\dashboard.py --live
+~~~
+
+1. In the intended Chrome profile open chrome://extensions. For an existing installation click **Reload**, allow the new downloads permission and confirm version 0.3.6.1. For a first installation enable Developer mode, select **Load unpacked** and choose C:\AI-Development\ContentFlow\chrome_extension.
+2. In that same window open http://127.0.0.1:8765/ and click **ContentFlow Chrome Companion** in Chrome's Extensions menu to pair this profile.
+3. Check the Chrome email and click **Verify current workspace**. Return to ContentFlow after the Notebook homepage loads. Confirm both addresses before relying on the observation. Sheets consent is unnecessary.
+
+4. Keep the dashboard and verification tab open. After verification, preview again and select one eligible, explicitly authorized record for the first live check. Review the project, source, actual email, sequence, output and filename before approving. Never use the full selection as a smoke test.
+5. Chrome must save to the Windows Downloads folder. The Companion stages an MP4 under Downloads/ContentFlow. ContentFlow validates and copies the file into the project output without replacing an existing file. A second copy remains in Downloads. If the transfer cannot be attributed to the exact notebook, the job stops for review.
+
+See [the installation and verification guide](docs/ACCOUNT-MANAGEMENT.md) for permissions, limitations and troubleshooting. The existing dedicated worker remains available by explicitly enabling **Advanced Tools** in step 3. Never use it to bypass an account restriction.
+
+Quick Start derives the output directory from Projects. If identical spreadsheet data is stored in multiple projects, review ownership before approving. Use the intended project's existing source or upload the original there. Existing jobs and approvals stay with their original project. A mismatched saved plan is blocked.
+
+Quick Start keeps project data separate from Notebook profiles. Select a saved snapshot, upload XLSX, CSV or TSV, or enter records manually. Local review, edits and execution use SQLite even if Sheets authorization expires. Choose a Notebook profile authorized for the selected data before approving a live batch.
+
+Open **Production** for project totals, filtered records and **Export CSV**. The date filter uses UTC. Preview a worksheet in Quick Start to save its mapping. The activity cards summarize local observations across projects. See [account management](docs/ACCOUNT-MANAGEMENT.md), [local storage](docs/LOCAL-DATA-PERSISTENCE.md) and [acceptance](docs/V0.3.3-ACCEPTANCE.md).
+
+Stop the previous dashboard with Ctrl+C before upgrading. Use the existing Windows user. The following commands start the isolated demo. For the production database, use the live command under Google Connections below.
 
 ```powershell
 Set-Location 'C:\AI-Development\ContentFlow'
@@ -81,7 +107,7 @@ Open http://127.0.0.1:8765/ if Windows does not open the page. **Quick Start →
 1. In **Quick Start**, select **Funnel Builders Expert** and **Generate and download new videos**.
 2. Choose or upload **Funnel Builders Experts.xlsx** and confirm **Reels FBE**, the recommended worksheet. Review A for topic, B for blog URL, C for sequence, D for prompt and optionally F for an existing notebook URL. Columns E and G are existing video link and video location. Leave the notebook field unassigned when selected records should use new notebooks.
 3. Select up to ten eligible sequences for a single batch, or target physical rows such as `8–17` or `2–10, 20–30`. Use **All worksheet records** to review registered records, including the existing blocked job for sequence 07.
-4. Set **Batch size** to **10** and **Concurrent jobs** to **1** for the first run. Short Video Overview and automatic downloading are built into this operation. Keep the project output directory and numbered filename defaults or enter your own.
+4. Set **Batch size** to **10** and **Concurrent jobs** to **1** for the first run. Short Video Overview and automatic downloading are built into this operation. Review the project output directory and numbered filename. Change the destination in Projects before previewing.
 5. Select **Preview records**. Search, filter or page through 10, 25, 50 or 100 records at a time. Explicitly select the records to use, individually or through the page and scope controls. Review the planned actions and expand prompts. The completed artifact supplies the final video title used in its filename.
 6. Select **Start Batch** and monitor jobs in **Jobs**. Validated files appear in **Downloads** as they finish. Quick Start restores the latest approved settings per project.
 
@@ -129,7 +155,7 @@ Uploads accept UTF-8, BOM-marked UTF-16 and Windows-1252. CSV supports comma, ta
 
 ## Local checkpoints
 
-This workspace has no Git repository. The code-only checkpoint is `data/contentflow-v0.1-code.zip`. It excludes runtime records, client fixtures, browser profiles, credentials and generated output. The pre-migration SQLite backups are `data/contentflow.pre-v02.db` and `data/contentflow-demo.pre-v02.db`. Keep these backups private. The upgrade adds tables to the existing databases and preserves jobs and download registrations.
+The code-only checkpoint is `data/contentflow-v0.1-code.zip`. It excludes runtime records, client fixtures, browser profiles, credentials and generated output. The pre-migration SQLite backups are `data/contentflow.pre-v02.db` and `data/contentflow-demo.pre-v02.db`. Keep these backups private. The upgrade adds tables to the existing databases and preserves jobs and download registrations.
 
 The live FBE 01 Download action matched Playwright's computed accessible name. The diagnostics intentionally redact labels outside a fixed allowlist, and their simplified DOM labels can differ from the computed name. The working downloader is unchanged. MP4 validation checks container structure. Playback is a separate acceptance test.
 
@@ -144,11 +170,11 @@ Set-Location 'C:\AI-Development\ContentFlow'
 .\.venv\Scripts\python.exe .\dashboard.py --live --open
 ```
 
-1. Open Quick Start at http://127.0.0.1:8765/, select a project, and expand **Google Connections**. For Sheets, reuse the connected account or select **Continue with Google**. Google opens in your system browser for account selection and read-only consent.
+1. Open Quick Start at http://127.0.0.1:8765/, select a project, and expand **Optional Google Sheets settings** only for remote Sheets access. For Sheets, reuse the connected account or select **Continue with Google**. Google opens in your system browser for account selection and read-only consent.
 2. Use **Switch Sheets account** only when you want to replace the grant. The original grant stays available if you cancel or if Google denies consent. If Google shows **403 access_denied** for an External app in Testing, ask the app owner to add the account under **Google Auth Platform → Audience → Test users**, cancel the pending attempt in ContentFlow, and try again. If Workspace policy blocks access, ask your administrator to review the app. [Google OAuth app states](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview)
 3. If the developer client has never been configured on this Windows account, **Continue with Google** opens **Advanced Settings**. The developer enables Sheets API, sets up consent, creates a **Desktop app** client, and saves the downloaded JSON there once. Existing installations reuse the developer configuration stored by ContentFlow. Google Desktop OAuth uses the system browser, loopback callback, and PKCE. [Google desktop OAuth guide](https://developers.google.com/identity/protocols/oauth2/native-app)
-4. Paste the spreadsheet URL, discover worksheets, choose **Reels FBE** for the FBE workbook, and import. Quick Start selects the first worksheet you imported. **Test Sheets connection** checks the grant with Google. Worksheet discovery also checks spreadsheet permissions.
-5. For Gemini Notebook, choose the **Original Notebook profile** or add and select another profile under **Manage Notebook profiles**. Use one Google account per profile. **Test Notebook connection** opens the dedicated Chrome profile for manual sign-in or MFA and checks the homepage, Create control and visible limits. Use **Open Notebook browser** to sign in or out manually. The Google account may match your Sheets account or be a different account authorized for the project.
+4. Paste a worksheet URL and choose **Validate and discover worksheets**. A public CSV export with a gid can be imported directly. For protected workbooks, use the saved grant to discover tabs, choose **Reels FBE** for the FBE workbook, and import. Quick Start selects the first worksheet you imported. **Test Sheets connection** checks the grant with Google. Worksheet discovery also checks spreadsheet permissions.
+5. For the legacy dedicated browser only, enable **Advanced Tools** in step 3 and choose **Switch Google Account**. Sheets consent is unnecessary. Use one Google account per profile. **Verify connection** and **Test Notebook connection** check the dedicated profile, visible account email, homepage controls and service restrictions. Use **Open Gemini Notebook** to sign in or out manually. The Google account may match your Sheets account or be a different account authorized for the project.
 6. Preview the selected records and check which Notebook profile will run them. Approve the client data for that account before starting. A saved job can resume only under its original browser profile. Sequence 07 remains blocked and is excluded from new Quick Start batches.
 
 ContentFlow stores Sheets credentials and tokens under `data/google-oauth.dpapi`, encrypted for the current Windows user. **Disconnect Sheets** clears the local Sheets grant and requests revocation. The existing Chrome profile stays at `browser_profiles/contentflow`. Added profiles each have their own protected local Chrome directory and are selected explicitly. No job automatically moves to another profile.

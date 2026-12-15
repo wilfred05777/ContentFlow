@@ -215,7 +215,7 @@ class GoogleConnection:
                 if error in {"admin_policy_enforced", "org_internal"}:
                     raise ValueError("Google Workspace policy blocked authorization. Ask your administrator to review this OAuth app and account.")
                 if error == "access_denied":
-                    raise ValueError("Google OAuth access denied (403). If the app is in Testing, ask the app owner to add this account under Audience → Test users. For a Workspace policy restriction, contact your administrator.")
+                    raise ValueError("Google Sheets access denied (403). Notebook sign-in and saved spreadsheets are unaffected. If the app is in Testing, ask the app owner to add this account under Audience → Test users. For a Workspace policy restriction, contact your administrator.")
                 if error or not code:
                     raise ValueError("Google authorization was cancelled or denied.")
                 result = self.request(TOKEN_URL, data=config["client"] | dict(grant_type="authorization_code",

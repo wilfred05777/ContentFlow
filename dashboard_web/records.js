@@ -1,4 +1,4 @@
-﻿"use strict";
+"use strict";
 
 let recordPage = null, recordRequest = 0, recordSearchTimer;
 let renderedGroupKey = "";
@@ -54,13 +54,21 @@ function recordPrompt(prompt) {
   return detail;
 }
 
+function productionFields(record) {
+  const job = record.job;
+  return [["Account", job?.account], ["Generation", jobLabel(job?.video_status)],
+    ["Download", jobLabel(job?.download_status)], ["Actual filename", job?.actual],
+    ["Completed (UTC)", job?.downloaded_at]];
+}
+
 function recordValues(record) {
   const input = record.inputs, dl = node("dl");
   dl.className = "record-details";
   const entries = [
+    ...productionFields(record),
     ["Source URL", input.source_url && link(input.source_url, input.source_url)],
     ["Generation prompt", input.prompt && node("pre", input.prompt)],
-    ["Notebook URL", input.notebook_url && link(input.notebook_url, input.notebook_url)],
+    ["Notebook URL", (record.job?.notebook_url || input.notebook_url) && link(record.job?.notebook_url || input.notebook_url, record.job?.notebook_url || input.notebook_url)],
     ["Planned action", recordAction(record)],
     ["Expected filename", record.filename?.replace("{title}", "[video title]")],
     ["Validation", recordFinding(record) || "Ready"]
@@ -101,14 +109,14 @@ function drawRecordPage() {
     const input = record.inputs;
     return row(recordTick(record), record.row, input.sequence, input.label,
       input.source_url && link(input.source_url, input.source_url), recordPrompt(input.prompt),
-      input.notebook_url && link(input.notebook_url, input.notebook_url), recordAction(record), recordBadge(record),
+      (record.job?.notebook_url || input.notebook_url) && link(record.job?.notebook_url || input.notebook_url, record.job?.notebook_url || input.notebook_url), recordAction(record), recordBadge(record),
       recordFinding(record) || (record.edited ? "Ready · locally edited" : "Ready"),
-      record.filename?.replace("{title}", "[video title]"), recordButtons(record));
+      record.filename?.replace("{title}", "[video title]"), ...productionFields(record).map(([, value]) => value || null), recordButtons(record));
   }));
   $("record-cards").replaceChildren(...data.records.map(renderRecordCard));
   if (!data.records.length) {
     const empty = row("No records match these filters.");
-    empty.firstElementChild.colSpan = 12;
+    empty.firstElementChild.colSpan = 17;
     $("quick-rows").append(empty);
     $("record-cards").append(node("p", "No records match these filters."));
   }
@@ -136,6 +144,7 @@ function updateRecordSummary() {
 }
 
 function selectionChanged() {
+  $("source-confirm").checked = false;
   $("quick-approval").checked = false;
   document.querySelectorAll(".record-select").forEach(tick => tick.checked = quickPicked.has(Number(tick.dataset.row)));
   updateRecordSummary();
@@ -143,6 +152,9 @@ function selectionChanged() {
 }
 
 function drawExecutionGroups() {
+  const details = $("approval-details");
+  details.replaceChildren();
+  $("source-confirm-label").hidden = true;
   if (!quickPlan || !quickPicked.size) {
     $("record-execution").textContent = "Preview the worksheet and select eligible records to build the execution plan.";
     $("record-start-help").textContent = "";
@@ -152,10 +164,31 @@ function drawExecutionGroups() {
   const size = quickPlan.config.batch_size, count = Math.ceil(quickPicked.size / size);
   $("record-execution").textContent = `${quickPicked.size} records · ${count} ${count === 1 ? "batch" : "batches"} · up to ${quickPlan.config.concurrency} concurrent jobs. `
     + `Output ${quickPlan.output_dir}. Filename ${quickPlan.filename_template}.`;
+  const sequences = [...quickPicked].sort((a, b) => a - b).map(n => quickPlan.sequences_by_row[n]);
+  const pattern = quickPlan.filename_template.replaceAll("{prefix}", quickPlan.project_prefix)
+    .replaceAll("{title}", "[video title]");
+  const status = workspaceMode() ? $("workspace-status").textContent : state.live ? quickPlan.verification_status : "Local demo";
+  const summary = [
+    ["Project", quickPlan.project_name + " (" + quickPlan.project_prefix + ")"],
+    ["Spreadsheet", quickPlan.source], ["Worksheet", quickPlan.worksheet],
+    ["Notebook account", workspaceMode() ? $("workspace-email").textContent || "Unverified workspace" : state.live ? (quickPlan.verified ? quickPlan.verified_account : "Verification required") : "Demo"],
+    ["Connection", status], ["Sequences", sequences.join(", ")],
+    ["Batch size", size], ["Filename", pattern],
+    ["Validation", quickPicked.size + " eligible selections. " + (recordPage?.totals.invalid || 0) + " invalid and " +
+      (recordPage?.totals.registered || 0) + " registered records excluded."]
+  ];
+  for (const [name, value] of summary) details.append(node("dt", name), node("dd", value));
+  if (state.live && quickPlan.other_projects.length) {
+    $("source-confirm-label").hidden = false;
+    $("source-confirm-text").textContent = "This spreadsheet is also saved in " + quickPlan.other_projects.join(", ") +
+      ". I confirm these records belong in " + quickPlan.project_name + ". Otherwise switch projects and select or upload the correct source.";
+  }
   const help = [];
+  if (workspaceMode()) help.push($("quick-start").disabled ? $("quick-policy").textContent : "Ready to start batch.");
+  else if (state.live && !quickPlan.verified) help.push("Verify the intended account in step 3, then preview again.");
   if (active()) help.push("Wait for the active batch to finish.");
   if (quickPlan.missing_sequences.length) help.push("Resolve the missing sequence numbers before starting.");
-  if (state?.live && !$("quick-approval").checked) help.push("Approve the checked records and Notebook account to start.");
+  if (!workspaceMode() && state?.live && !$("quick-approval").checked) help.push("Approve the checked records and Notebook account to start.");
   if (count > 1) help.push("Starting runs the first batch. Start the remaining approved batches from Jobs.");
   $("record-start-help").textContent = help.join(" ");
   $("record-groups").hidden = false;
@@ -324,6 +357,9 @@ $("record-source-refresh").onclick = perform(async () => {
     const data = await api(path + `quick/source/${plan.quick.source_id}/${plan.quick.sheet}/refresh`, "POST");
     if (quickPlan !== plan) return;
     if (data.changed) quickPicked.clear();
+    const selected = sourceList.find(s => s.id === plan.quick.source_id);
+    if (selected) selected.sheets[plan.quick.sheet].refreshed_at = new Date().toISOString();
+    $("snapshot-info").textContent = "Refreshed from Google Sheets. Changes saved locally.";
     await previewRecords(recordPage?.page);
     $("record-feedback").textContent = data.changed
       ? `${data.changed} physical rows changed. Rows: ${data.rows.join(", ")}${data.changed > data.rows.length ? " (first 100)" : ""}. Review again before approving.`
