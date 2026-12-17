@@ -47,7 +47,7 @@ def test_companion_sessions_and_execution_gate(tmp_path, monkeypatch):
         a, b = [post("companion/session")["session"] for _ in range(2)]
         def status(key):
             return post("companion/status", session=key)
-        assert status(a) == {"state": "disconnected"}
+        assert status(a)["state"] == "disconnected"
         observation = dict(session=a, instance="a"*32, state="homepage", email="One@example.com", notebook="one@example.com")
         report = "companion/report"
         post(report, observation, origin="https://example.com", expected=403)
@@ -65,7 +65,11 @@ def test_companion_sessions_and_execution_gate(tmp_path, monkeypatch):
             assert status(b)["state"] == state
         post(report, dict(second, email=""), token=token_b)
         assert status(b)["state"] == "identity_unavailable"
-        assert status(a) == dict(state="verified", email="one@example.com", notebook="one@example.com")
+        info = status(a)
+        assert info["identity_verified"] and not info["verified"] and info["paired"]
+        assert info["notebook"] == info["email"] == "one@example.com"
+        assert not info["reported_adapter"] and info["expected_adapter"] == "notebook-v3"
+        assert info["heartbeat"] and token not in json.dumps(info) and a not in json.dumps(info)
         source = upload(base, 2)
         plan = post("workspace/1/quick/preview", params(source), a)
         assert plan["browser_mode"] == "companion" and plan["verified_account"] == "one@example.com"
@@ -79,7 +83,10 @@ def test_companion_sessions_and_execution_gate(tmp_path, monkeypatch):
         from types import SimpleNamespace
         now = companion.time.monotonic()
         monkeypatch.setattr(companion, "time", SimpleNamespace(monotonic=lambda: now + 30))
-        assert status(a) == {"state": "disconnected"}
+        assert status(a)["state"] == "disconnected"
+        monkeypatch.setattr(companion, "time", SimpleNamespace(monotonic=lambda: now + 601))
+        post("companion/status", session=a, expected=410)
+        post(report, observation, token=token, expected=403)
 
 
 def test_chrome_workspace_default_no_fallback(tmp_path, monkeypatch):
@@ -128,7 +135,7 @@ def call(base, path, data, key="", token="", expected=200):
 
 def paired(key):
     return dict(session=key, instance="d"*32, state="homepage", email="test@example.com",
-                notebook="test@example.com", adapter="notebook-v2")
+                notebook="test@example.com", adapter="notebook-v3", extension_version="0.4.4")
 
 
 @pytest.mark.parametrize("block", [False, True])
@@ -196,8 +203,15 @@ def test_workspace_execution_through_http(tmp_path, monkeypatch, block):
                 reply["value"] = "no"
             if op in ("prepareShort","generate"):
                 assert task["args"]["prompt"] == "Prompt about record 1"
+                assert task["args"]["source"] == "https://example.com/1"
+                assert task["args"]["language"] == "English" and not task["args"]["later"]
             if op == "video":
-                reply["value"] = "Fixture title"
+                if operations.count("video") == 1:
+                    assert store.jobs(1)[0]["checkpoint"] == "generation_intent"
+                    reply.update(value="", generating=True)
+                else:
+                    assert store.jobs(1)[0]["checkpoint"] == "generation_submitted"
+                    reply["value"] = "Fixture title"
             if op == "download":
                 name = task["args"]["name"]
                 file = tmp_path / "Downloads" / "ContentFlow" / name
@@ -244,9 +258,17 @@ def test_chrome_workspace_approval_and_notebook_controls(tmp_path, monkeypatch):
             page.locator("#quick-preview").click()
             page.locator("#record-cards input[data-row='2']").check()
             expect(page.locator("#quick-approval")).to_be_disabled()
-            token = call(base,"companion/report",obs)["token"]
+            legacy = obs | {"adapter":"notebook-v1", "extension_version":"0.4.0"}
+            token = call(base,"companion/report",legacy)["token"]
             panel.evaluate("el => el.dataset.bridge='connected'")
-            expect(page.locator("#workspace-status")).to_contain_text("verified")
+            expect(page.locator("#workspace-status")).to_contain_text("received notebook-v1")
+            expect(page.locator("#approval-details")).to_contain_text("received notebook-v1")
+            expect(page.locator("#current-account")).to_contain_text("execution blocked")
+            expect(page.locator("#workspace-diagnostics")).to_contain_text("0.4.0")
+            expect(page.locator("#quick-approval")).to_be_disabled()
+            call(base,"companion/report",obs,token=token)
+            expect(page.locator("#workspace-status")).to_contain_text("account verified")
+            expect(page.locator("#workspace-diagnostics")).to_contain_text("0.4.4")
             expect(page.locator("#quick-approval")).to_be_enabled()
             expect(page.locator("#record-cards input[data-row='2']")).to_be_checked()
             page.locator("#quick-preview").click()
@@ -255,6 +277,17 @@ def test_chrome_workspace_approval_and_notebook_controls(tmp_path, monkeypatch):
             page.locator("#quick-approval").check()
             expect(page.locator("#quick-start")).to_be_enabled()
             expect(page.locator("#quick-policy")).to_contain_text("Ready to start")
+            page.locator("#workspace-reconnect").click()
+            page.wait_for_function("key => {const s=document.querySelector('#workspace-panel').dataset.session; return s && s!==key}", arg=key)
+            expect(page.locator("#quick-start")).to_be_disabled()
+            expect(page.locator("#quick-approval")).not_to_be_checked()
+            obs = paired(panel.get_attribute("data-session"))
+            token = call(base,"companion/report",obs)["token"]
+            panel.evaluate("el => el.dataset.bridge='connected'")
+            expect(page.locator("#quick-approval")).to_be_enabled(timeout=9000)
+            expect(page.locator("#record-cards input[data-row='2']")).to_be_checked()
+            page.locator("#quick-approval").check()
+            expect(page.locator("#quick-start")).to_be_enabled()
             call(base,"companion/report",obs | {"state":"quota"},token=token)
             expect(page.locator("#quick-start")).to_be_disabled()
             expect(page.locator("#quick-approval")).not_to_be_checked()
@@ -266,8 +299,8 @@ def test_chrome_workspace_approval_and_notebook_controls(tmp_path, monkeypatch):
             <button onclick="window.created=true">Create notebook</button>
             <aside aria-label="Sources"><input placeholder="Search the web for new sources" onkeydown="window.entered=event.key">
             <button onclick="window.opened=true">Web</button>
-            <button aria-label="Search" onclick="window.submitted=true;document.querySelector('a').hidden=false">Go</button>
-            <a hidden href="https://example.com/1">Example</a></aside>
+            <button aria-label="Search" onclick="window.submitted=true;document.querySelector('source-card').hidden=false">Go</button>
+            <source-card hidden style="display:block"><input type="checkbox" checked><a href="https://example.com/1">Example</a></source-card></aside>
             <input aria-label="Notebook title" value="Fixture">
             <section aria-label="Studio"><button onclick="document.querySelector('dialog').showModal()">Customize Video Overview</button></section>
             <dialog aria-label="Video Overview"><label><input type="radio">Short</label>
@@ -289,10 +322,10 @@ def test_chrome_workspace_approval_and_notebook_controls(tmp_path, monkeypatch):
             assert step("hasVideo") == {"value":"no"}
             assert step("rename",prefix="01-FBE") == {"value":"ok"}
             prompt = "  Keep spacing.\nSecond line!  "
-            assert step("prepareShort",prompt=prompt) == {"value":"ok"}
-            assert step("generateLater",prompt=prompt) == {"error":"control"}
+            assert step("prepareShort",prompt=prompt,source=source) == {"value":"ok"}
+            assert step("generateLater",prompt=prompt,source=source)["error"] == "generateLater"
             assert not tab.evaluate("Boolean(window.generated)")
-            assert step("generate",prompt=prompt) == {"value":"ok"} and tab.evaluate("window.generated")
+            assert step("generate",prompt=prompt,source=source) == {"value":"ok"} and tab.evaluate("window.generated")
             tab.evaluate("""document.body.insertAdjacentHTML('beforeend',`
                 <artifact-library-item style="display:block"><span>Video Overview</span>
                 <h3>Mock title</h3><button>Play</button>

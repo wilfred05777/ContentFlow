@@ -14,6 +14,7 @@ function updateQuickOutputHint() {
   if (project) $("quick-output").value = project.output_dir || state.settings.output_dir + "/" + project.prefix;
 }
 
+let readinessRequest = 0;
 let readinessKey = "", readinessError = "";
 function reviewSelection(account) {
   const rows = [...quickPicked].sort((a,b) => a-b);
@@ -21,11 +22,13 @@ function reviewSelection(account) {
   const key = JSON.stringify([quickPlan.id, account.selection_revision, body]);
   if (key !== readinessKey) {
     readinessKey = key;
+    $("quick-approval").checked = false;
     readinessError = "Checking selected records and account...";
+    const request = ++readinessRequest;
     api(workspacePath()+"quick/"+quickPlan.id+"/readiness","POST",body)
       .then(result => result.ready ? "" : "Preview the records again.", error => error.message)
       .then(message => {
-        if (key !== readinessKey) return;
+        if (request !== readinessRequest || key !== readinessKey) return;
         readinessError = message;
         updateQuickStart();
       });
@@ -68,6 +71,8 @@ function updateQuickStart() {
   $("quick-approval").disabled = Boolean(reason);
   if (!reason && live && !$("quick-approval").checked) reason = "Awaiting approval. Review this plan and check the authorization box.";
   $("quick-start").disabled = Boolean(reason);
+  if (workspaceMode()) $("workspace-readiness").textContent =
+    "Execution readiness: " + (reason || "Ready to start batch.");
   $("quick-policy").textContent = (!live ? "Demo mode. Downloads are synthetic MP4 test fixtures. " :
     (quickPlan?.quick.generate_later ? "Generate later only. " : "") + (workspaceMode() ? "Current Chrome workspace" : notebookProfileName()) + (generating ?
       ". Create or resume notebooks, import sources, submit Shorts and download. " :
@@ -188,7 +193,8 @@ function drawQuickWorksheet(preset = null) {
     select.name = role;
     if (extras[role]) select.dataset.metadata = "true";
     setOptions(select, [["", "Unassigned"], ...(sheet?.columns || []).map(col => [col.letter, col.header ? col.letter + " · " + col.header : col.letter])],
-      preset ? preset.columns[role] || preset.metadata?.[role] : incompatibleFbe ? "" : sheet?.suggested[role]);
+      extras[role] ? preset?.metadata?.[role] || sheet?.metadata?.[role] :
+        preset ? preset.columns[role] : incompatibleFbe ? "" : sheet?.suggested[role]);
     label.append(select);
     return label;
   }));
@@ -316,6 +322,8 @@ $("quick-start").onclick = perform(async () => {
       });
     } catch (error) {
       if (revision === quickRevision && path === workspacePath()) {
+        readinessKey = "";
+        $("quick-approval").checked = false;
         $("quick-start-error").textContent = error.message;
         $("quick-start-error").hidden = false;
         $("quick-start-recovery").hidden = !/refresh|already associated|preview/i.test(error.message);

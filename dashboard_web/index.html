@@ -54,7 +54,7 @@
     <p data-google="sheet-status" role="status"></p><div data-google="preview-data"></div>
    </div>
  </template>
- <aside><div class="brand"><h1>ContentFlow <small>0.4.1</small></h1><button type="button" id="menu-toggle" aria-controls="dashboard-nav" aria-expanded="false"><span aria-hidden="true">☰</span> Menu</button></div>
+ <aside><div class="brand"><h1>ContentFlow <small>0.4.4</small></h1><button type="button" id="menu-toggle" aria-controls="dashboard-nav" aria-expanded="false"><span aria-hidden="true">☰</span> Menu</button></div>
  <p id="mode"></p><nav id="dashboard-nav" aria-label="Dashboard">
   <button data-view="quick" aria-current="true">Quick Start</button><button data-view="projects">Projects</button>
   <button data-view="production">Production</button><button data-view="jobs">Production Queue</button><button id="accounts-nav">Google Accounts</button><button data-view="downloads">Downloads</button>
@@ -99,6 +99,10 @@
        <h3>Current Chrome workspace</h3>
        <p id="workspace-status" role="status">Checking Chrome Companion...</p>
        <p id="workspace-email"></p>
+       <details><summary>Connection diagnostics</summary>
+        <dl class="record-details" id="workspace-diagnostics"></dl>
+        <p id="workspace-readiness"></p>
+       </details>
        <div class="toolbar">
         <button type="button" id="workspace-verify" class="primary" disabled>Verify current workspace</button>
         <button type="button" id="workspace-open" disabled>Sign in with Google</button>
@@ -182,7 +186,7 @@
       <div class="toolbar record-filters">
        <label>Search records<input type="search" id="record-search" maxlength="200" placeholder="Topic, sequence or source"></label>
        <label>Sort by<select id="record-sort"><option value="row">Worksheet row</option><option value="sequence">Sequence</option><option value="label">Topic</option></select></label>
-       <label>Status<select id="record-status"><option value="">All statuses</option><option value="eligible">Eligible</option><option value="unprocessed">Unprocessed</option><option value="ready">Ready</option><option value="running">Running</option><option value="video_ready">Ready to download</option><option value="downloaded">Downloaded</option><option value="manual">Requires manual intervention</option><option value="invalid">Invalid</option><option value="registered">Registered</option><option value="pending">Pending</option><option value="generating">Generating</option><option value="failed">Failed</option><option value="blocked">Blocked</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select></label>
+       <label>Status<select id="record-status"><option value="">All statuses</option><option value="eligible">Eligible</option><option value="unprocessed">Unprocessed</option><option value="ready">Ready</option><option value="running">Running</option><option value="video_ready">Ready to download</option><option value="downloaded">Downloaded</option><option value="manual">Requires manual intervention</option><option value="invalid">Invalid</option><option value="external">Completed externally</option><option value="registered">Registered</option><option value="pending">Pending</option><option value="generating">Generating</option><option value="failed">Failed</option><option value="blocked">Blocked</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select></label>
        <label>Rows per page<select id="record-size"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
        <button type="button" id="record-refresh">Refresh records</button><button type="button" id="record-source-refresh" hidden>Refresh from Google Sheets</button>
       </div>
@@ -201,12 +205,13 @@
       <div class="toolbar pagination" aria-label="Record pages"><button type="button" id="quick-prev">Previous</button>
        <label>Page<input type="number" id="record-page" min="1" value="1"></label><span id="record-page-total"></span>
        <button type="button" id="quick-next">Next</button></div>
+      <details><summary>Advanced Tools and plan details</summary>
       <button type="button" id="quick-builder">Open in Workflow Builder</button>
-      <details><summary>Advanced Details</summary><pre id="quick-details"></pre></details>
+      <pre id="quick-details"></pre></details>
      </div>
     </fieldset>
    <fieldset><legend>8. Review and approve execution</legend>
-    <p id="quick-policy"></p>
+    <p id="quick-progress"></p><p id="quick-policy" role="status"></p>
     <p id="record-execution" role="status"></p><details id="record-groups" hidden><summary>Planned batches</summary><ol id="record-group-list"></ol></details>
     <dl class="record-details" id="approval-details"></dl>
     <label id="source-confirm-label" class="check-label" hidden><input id="source-confirm" type="checkbox"><span id="source-confirm-text"></span></label>

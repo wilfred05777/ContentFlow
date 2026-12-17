@@ -1,8 +1,35 @@
 # ContentFlow
 
-## 0.4.1 - Notebook source import
+## 0.4.4 - Automatic Short generation and notebook recovery
 
-Stop the dashboard with Ctrl+C and reload the existing unpacked Chrome Companion in chrome://extensions. Confirm 0.4.1. Keep the original profile and extension data. Restart in PowerShell.
+Use the 0.4.4 dashboard and Chrome Companion together. Stop an idle dashboard with Ctrl+C. A browser refresh alone can display the new HTML while the older Python process still serves the API. Restart in PowerShell.
+
+~~~powershell
+Set-Location 'C:\AI-Development\ContentFlow'
+.\.venv\Scripts\python.exe .\dashboard.py --live
+~~~
+
+In the original authorized Chrome profile, open chrome://extensions and reload the existing unpacked ContentFlow Chrome Companion from C:\AI-Development\ContentFlow\chrome_extension. Confirm 0.4.4. Preserve the original extension ID, storage and Sheets grant. Open or hard-refresh http://127.0.0.1:8765/ in that profile. Click the Companion toolbar icon on the dashboard to pair or restore a missing content script. Select Verify current workspace, sign in manually if prompted and keep the Notebook homepage in the same window. Compare the Chrome and Notebook addresses with the intended authorized account. Sheets authorization is independent.
+
+Open Connection diagnostics in section 3. Both the backend and extension should report 0.4.4, both adapter fields should read notebook-v3, pairing should be connected and the heartbeat should advance. A matching Notebook identity alone cannot authorize execution. An older worker may report notebook-v1 or omit its version. If the backend is unknown restart Python. If the reported protocol differs, reload the correct unpacked extension and click its toolbar icon on the dashboard. Reconnect browser issues a new session challenge. Verify current workspace requests a new observation. Approval is cleared during verification.
+
+### Connection recovery
+
+A heartbeat older than 25 seconds disables execution. The dashboard checks again on return to the tab. After 10 minutes without reports the server discards the session. A server restart also discards sessions. A rejected token or expired session triggers a fresh challenge while idle. Reconnect browser does this manually without reloading the page. Eligible Quick Start checks survive in-place reconnection. A changed worksheet, project switch or full page reload can require reselection. Review the new preview and approve again. Never reload an active batch to retry a submission. If interrupted, inspect Production Queue and the existing notebook before resuming. Do not switch accounts to work around a restriction.
+
+Pairing uses extension local storage. The verification tab and token use session storage. A worker restart can reuse them, but an interrupted execution tab or command may require manual reconciliation. The server records state changes, late heartbeats, adapter compatibility and rejected credentials without logging their values.
+
+### Resume an approved notebook
+
+Open Production Queue, clear the selection and select only the unfinished job with the saved Notebook URL. Confirm its account, project, sequence, blog URL, destination and mapped prompt. For Reels FBE the prompt is column D (PROMPT erdo). Keep standard timing and leave Generate later unchecked. Click Start selected batch once and confirm the displayed scope. The Companion requires this dashboard click after a restart. Never create a replacement batch for an ambiguous submission.
+
+ContentFlow opens the imported website title in Sources, waits for Source guide, and verifies the original URL, summary, article and selection. A truncated title or an article link alone cannot establish identity. When the guide replaces the list, the same stable source ID can link the verified row to its detail view. An existing guide is reused. An untitled notebook can proceed.
+
+The worker checks Studio for existing video work, opens Video Overview, selects Short and verifies the entire Custom topic before clicking Generate now. It checks the focus choice again after suggestions load. If a later check fails, review the job's event history and diagnostic before resuming. FBE defaults to English with producer notes off. The job records submission intent before the click and a separate event after it. Only a generating or completed artifact confirms submission. An unresolved intent resumes monitoring without a second click. Check the saved MP4 and numbered filename after completion.
+
+## 0.4.1 - Notebook source import (historical)
+
+Stop the dashboard with Ctrl+C and reload the existing unpacked Chrome Companion in chrome://extensions. Use the current version listed above. Keep the original profile and extension data. Restart in PowerShell.
 
 ~~~powershell
 Set-Location 'C:\AI-Development\ContentFlow'

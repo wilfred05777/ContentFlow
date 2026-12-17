@@ -21,7 +21,7 @@ from job_store import DEFAULT_NOTEBOOK_PROFILE, integrity_detail, index_sheet
 from production import ledger, activity, production_csv, reconcile
 from sheets_source import public_sheet
 from notebook_workflow import notebook_identity
-from quick_video import (QuickConfig, QuickStart, RecordEdit, RecordSelection, annotate,
+from quick_video import (QuickConfig, QuickStart, RecordEdit, RecordSelection, annotate, external_video, linked_sequences,
                          partition_rows, profile, record_hash, record_page, worksheet_jobs, worksheet_revision)
 from sheets_source import discover, fetch_worksheets, spreadsheet_identity
 from workflows import ACTIONS, OPERATORS, TEMPLATES, Workflow, execution_preview, suggest
@@ -202,7 +202,9 @@ def attach(app):
         from dashboard import validated_download
         for r in rows:
             if r["status"] == "completed" and not validated_download(r, live=app.state.manager.live):
-                r.update(status="recovery_required", tags=["recovery_required","manual"])
+                r.update(status="recovery_required", tags=["recovery_required", "manual"])
+                if r.get("external_video") or r.get("manual_completion"):
+                    r["tags"].append("external")
         selected = [r for r in rows if (not worksheet or r["worksheet"] == worksheet)
                     and (not account or r.get("profile") == account)
                     and (not day or (r.get("downloaded_at") or r.get("updated_at") or "")[:10] == day)
@@ -213,18 +215,24 @@ def attach(app):
                             headers={"Content-Disposition": "attachment; filename=production.csv"})
         counts = {k: sum(k in r["tags"] for r in selected) for k in
                   ("ready", "pending", "running", "generating", "downloaded", "completed", "failed", "blocked")}
+        finished = sum("external" in r["tags"] or "completed" in r["tags"] for r in selected)
+        if any("external" in r["tags"] for r in selected):
+            counts["external"] = sum("external" in r["tags"] for r in selected)
         pages = max(1, (len(selected)+49)//50)
         page = min(pages, max(1, page))
         progress = dict(queued=sum(r["status"] == "queued" for r in selected),
                         ready_to_download=sum(r["status"] != "completed" and r.get("checkpoint") in
                                               {"video_ready","downloading","downloaded"} for r in selected),
-                        remaining=len(selected)-counts["completed"],
-                        completion=f"{100*counts['completed']/max(1,len(selected)):.1f}%")
+                        remaining=len(selected)-finished,
+                        completion=f"{100*finished/max(1,len(selected)):.1f}%")
+        statuses = {r["status"] for r in rows}
+        if any("external" in r["tags"] for r in rows):
+            statuses.add("external")
         accounts = {r["profile"]:r["account"] for r in rows if r.get("profile")}
         return dict(progress=progress, accounts=[dict(profile=k,account=v) for k,v in accounts.items()],
                     counts=dict(total=len(selected), **counts), rows=selected[(page-1)*50:page*50],
                     worksheets=sorted({r["worksheet"] for r in rows}), page=page, pages=pages,
-                    statuses=sorted({r["status"] for r in rows}), activity=activity(store(), day))
+                    statuses=sorted(statuses), activity=activity(store(), day))
 
     def dataset(project_id, source_id, index):
         rows = store().rows("SELECT name,sheets FROM data_sources WHERE project_id=? AND id=?", (project_id, source_id))
@@ -497,6 +505,8 @@ def attach(app):
                     from spreadsheet_reader import column_index
                     record["metadata"] = {key: cell(sheet, row, column_index(col) + 1)
                                           for key, col in quick.metadata.items()}
+                if "video_url" in quick.metadata:
+                    record["metadata"]["video_url"] = external_video(sheet, row, quick.metadata)
                 if row in changed:
                     record["edited"] = True
                     record["local_values"] = json.loads(changed[row]["changes"])
@@ -554,7 +564,9 @@ def attach(app):
     @app.post("/api/workspace/{project_id}/quick/preview")
     def quick_preview(project_id: int, data: QuickConfig, paged: bool = False):
         _, sheet = dataset(project_id, data.source_id, data.sheet)
-        snapshot = prepare_plan(project_id, data.workflow(profile(sheet)), quick=data)
+        info = profile(sheet)
+        data.metadata = {**info["metadata"], **data.metadata}
+        snapshot = prepare_plan(project_id, data.workflow(info), quick=data)
         if paged:
             summary = {key: value for key, value in snapshot.items() if key not in {"included", "invalid", "skipped"}}
             summary["sequences_by_row"] = {r["row"]: r["inputs"]["sequence"] for r in snapshot["included"]}
@@ -680,6 +692,10 @@ def attach(app):
             else:
                 check_revision(db, project_id, snapshot)
                 groups = partition_rows(snapshot, data.rows)
+                if snapshot["quick"]["operation"] == "queue_video":
+                    linked = linked_sequences(db, project_id, snapshot["worksheet"])
+                    if any(int(r["inputs"]["sequence"]) in linked for group in groups for r in group):
+                        raise ValueError("External video linked. Refresh the worksheet before generation.")
                 settings = store().settings()
                 check_project(db, store().project(project_id), settings, snapshot, live=manager.live)
                 if manager.live:

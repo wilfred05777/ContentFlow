@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import PureWindowsPath
 
 from job_store import DEFAULT_NOTEBOOK_PROFILE, index_sheet
-from quick_video import QuickConfig, profile, record_hash, status_tags
+from quick_video import QuickConfig, external_video, linked_sequences, profile, record_hash, status_tags
 from workflows import execution_preview
 
 
@@ -40,6 +40,20 @@ def reconcile(db, source, index, old, sheet, url):
     db.execute("UPDATE production_records SET physical_row=NULL WHERE source_id=? AND sheet=? AND physical_row<0",
                (source, index))
     index_sheet(db, source, index, sheet, url)
+
+
+def job_has_external_video(db, job_id):
+    row = db.execute("""
+        SELECT r.physical_row, json_extract(s.sheets, '$[' || r.sheet || ']') AS worksheet, w.mapping
+        FROM production_records r JOIN data_sources s ON s.id=r.source_id
+        LEFT JOIN worksheet_settings w ON w.source_id=r.source_id AND w.sheet=r.sheet
+        WHERE r.job_id=? AND r.physical_row IS NOT NULL""", (job_id,)).fetchone()
+    if not row or not row["worksheet"]:
+        return False
+    sheet = json.loads(row["worksheet"])
+    mapping = json.loads(row["mapping"] or "{}")
+    metadata = {**profile(sheet)["metadata"], **mapping.get("metadata", {})}
+    return bool(external_video(sheet, row["physical_row"], metadata))
 
 
 def job_details(store, project):
@@ -84,12 +98,14 @@ def mapped_rows(db, project, source, index, sheet):
         for group in ("included", "invalid"):
             for item in plan[group]:
                 n = item["row"]
-                yield n, item["inputs"], ("invalid" if n in conflicts else
+                inputs = item["inputs"]
+                inputs["external_video"] = external_video(sheet, n, {**meta["metadata"], **cfg.metadata})
+                yield n, inputs, ("invalid" if n in conflicts else
                                          "eligible" if group == "included" else "invalid")
     except ValueError:
         for n, values in enumerate(sheet["rows"], 1):
             if n >= start and any(x not in ("", None) for x in values):
-                yield n, {}, "unmapped"
+                yield n, {"external_video": external_video(sheet, n, meta["metadata"])}, "unmapped"
 
 
 def ledger(store, project_id):
@@ -104,6 +120,7 @@ def ledger(store, project_id):
         for src in db.execute("SELECT * FROM data_sources WHERE project_id=?", (project_id,)):
             for i, sheet in enumerate(json.loads(src["sheets"])):
                 name = f'{src["name"]} / {sheet["name"]}'
+                linked = linked_sequences(db, project_id, sheet["name"])
                 links = {r["physical_row"]: r for r in db.execute(
                     "SELECT * FROM production_records WHERE source_id=? AND sheet=?", (src["id"], i))}
                 for n, data, kind in mapped_rows(db, project, src["id"], i, sheet):
@@ -121,9 +138,14 @@ def ledger(store, project_id):
                         kind = "invalid"
                     if identity and kind == "eligible":
                         notebooks.add(identity)
+                    video = data.get("external_video")
+                    manual = bool(re.fullmatch("[0-9]{1,9}", seq) and int(seq) in linked)
+                    if video or manual:
+                        kind = "external"
                     if job:
                         seen.add(job["id"])
-                        yield dict(job, worksheet=name, uid=job["uid"] or (link["uid"] if link else None), physical_row=n, tags=sorted(status_tags(job)),
+                        yield dict(job, worksheet=name, uid=job["uid"] or (link["uid"] if link else None), physical_row=n, external_video=video, manual_completion=manual,
+                                   tags=sorted(status_tags(job) | ({"external"} if video or manual else set())),
                                    blog_keyword=job["blog_keyword"] or data.get("label", ""),
                                    blog_url=job["blog_url"] or data.get("source_url", ""),
                                    prompt=job["prompt"] or data.get("prompt", ""))
@@ -131,7 +153,8 @@ def ledger(store, project_id):
                         yield dict(worksheet=name, uid=link["uid"] if link else None, physical_row=n,
                                    sequence=seq, blog_keyword=data.get("label"), blog_url=data.get("source_url"),
                                    prompt=data.get("prompt"), notebook_url=data.get("notebook_url"),
-                                   status="ready" if kind == "eligible" else kind, tags=sorted(status_tags(None, kind)))
+                                   external_video=video, manual_completion=manual, status="ready" if kind == "eligible" else kind,
+                                   tags=["external"] if video or manual else sorted(status_tags(None, kind)))
     for key, job in jobs.items():
         if key not in seen:
             yield dict(job, worksheet="Historical jobs", tags=sorted(status_tags(job)))

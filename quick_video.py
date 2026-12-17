@@ -11,6 +11,7 @@ from datasets import cell, letter
 from notebook_workflow import notebook_identity, notebook_url
 from output_paths import workflow_video_path
 from records import format_sequence
+from spreadsheet_reader import column_index
 from workflows import Workflow, valid_url
 
 LABELS = {"sequence": "Sequence", "source_url": "Blog or source URL", "prompt": "Generation prompt",
@@ -55,14 +56,61 @@ def profile(sheet):
     suggested = {}
     for role, pattern in HEADERS.items():
         matching = [column["letter"] for column, values in zip(columns, samples)
-                    if re.search(pattern, column["header"], re.I) and column_kind(values, role)]
+                    if re.search(pattern, column["header"], re.I) and column_kind(values, role)
+                    and not (role == "source_url" and re.search(r"\bvideo\b", column["header"], re.I)
+                             and not re.search(r"\b(blog|article|source)\b", column["header"], re.I))]
         if len(matching) == 1:
             suggested[role] = matching[0]
     if fbe and width >= 3 and not columns[2]["header"].strip() and column_kind(samples[2], "sequence"):
         suggested.setdefault("sequence", "C")
     fbe_ok = fbe and all(suggested.get(role) == FBE[role] for role in ("label", "source_url", "sequence", "prompt"))
-    return dict(name=sheet["name"], columns=columns, header=header, start=start, suggested=suggested,
+    metadata = {}
+    for role, pattern in (("video_url", r"(?i)\bvideo\b.*\b(link|url)\b"),
+                          ("location", r"(?i)\bvideo location\b")):
+        matches = [c["letter"] for c in columns if re.search(pattern, c["header"])
+                   and not re.search(HEADERS["notebook_url"], c["header"], re.I)]
+        if len(matches) == 1:
+            metadata[role] = matches[0]
+    if fbe_ok:
+        if width >= 5:
+            metadata["video_url"] = "E"
+        if width >= 6:
+            suggested.setdefault("notebook_url", "F")
+        if width >= 7:
+            metadata["location"] = "G"
+    return dict(name=sheet["name"], columns=columns, header=header, start=start, suggested=suggested, metadata=metadata,
                 fbe=fbe, fbe_compatible=fbe_ok, rows=len(sheet["rows"]))
+
+
+def linked_sequences(db, project_id, worksheet):
+    """Use saved Google links when an older copy of the same worksheet is previewed."""
+    linked = set()
+    for source in db.execute("SELECT id,sheets FROM data_sources WHERE project_id=? AND kind='Google Sheets'",
+                             (project_id,)):
+        for index, sheet in enumerate(json.loads(source["sheets"])):
+            if sheet["name"].strip().casefold() != worksheet.strip().casefold():
+                continue
+            settings = db.execute("SELECT mapping FROM worksheet_settings WHERE source_id=? AND sheet=?",
+                                  (source["id"], index)).fetchone()
+            mapping = json.loads(settings["mapping"]) if settings and settings["mapping"] else {}
+            info = profile(sheet)
+            sequence = mapping.get("columns", {}).get("sequence") or info["suggested"].get("sequence")
+            metadata = {**info["metadata"], **mapping.get("metadata", {})}
+            if not sequence or not metadata.get("video_url"):
+                continue
+            for row in range(mapping.get("start") or info["start"], len(sheet["rows"]) + 1):
+                raw = cell(sheet, row, column_index(sequence) + 1).strip()
+                if re.fullmatch(r"[0-9]{1,9}(?:\.0+)?", raw) and external_video(sheet, row, metadata):
+                    linked.add(int(raw.split(".")[0]))
+    return linked
+
+
+def external_video(sheet, row, metadata):
+    col = metadata.get("video_url")
+    if not col:
+        return ""
+    details = sheet.get("details", {}).get(f"{col.upper()}{row}", {})
+    return cell(sheet, row, column_index(col) + 1).strip() or details.get("hyperlink", "")
 
 
 class QuickConfig(BaseModel):
@@ -186,7 +234,12 @@ def record_page(snapshot, search, status, page, size, eligible_only=False, sort=
         if eligible_only and kind != "eligible":
             continue
         for record in records:
-            if status and status != kind and status not in status_tags(record.get("job"), kind):
+            tags = status_tags(record.get("job"), kind)
+            if record.get("external") and not record.get("job") and kind != "eligible":
+                tags.clear()
+            if record.get("external"):
+                tags.add("external")
+            if status and status != kind and status not in tags:
                 continue
             if query and not any(query in str(value).casefold() for value in (
                     record["row"], *record["inputs"].values(), *record["findings"])):
@@ -208,6 +261,7 @@ def annotate(snapshot, config, store, project_id):
     notebooks = {identity: job for job in store.rows("SELECT id,project_id,sequence,status,error,notebook_url FROM jobs WHERE notebook_url IS NOT NULL")
                  if (identity := notebook_identity(job["notebook_url"]))}
     with store.transaction() as db:
+        linked = linked_sequences(db, project_id, snapshot["worksheet"])
         known_rows = worksheet_jobs(db, project_id, config.source_id, config.sheet)
         identities = {r[0]: r[1] for r in db.execute(
             "SELECT physical_row,uid FROM production_records WHERE source_id=? AND sheet=?",
@@ -238,6 +292,16 @@ def annotate(snapshot, config, store, project_id):
             original_sequence = re.fullmatch(r"([0-9]{1,9})(?:\.0+)?", previous)
             if original_sequence:
                 existing = existing or jobs.get(int(original_sequence[1]))
+            video_link = record.get("metadata", {}).get("video_url", "").strip()
+            if sequence in linked or video_link:
+                record["external"] = True
+                if config.operation == "queue_video":
+                    record["findings"].append("A saved Google worksheet with this name and sequence has an external video. Review the original sheet."
+                                              if not video_link else
+                                              "External video link found. Review the linked video before further production.")
+                if config.operation == "queue_video" and not existing and notebook not in notebooks:
+                    skipped.append(record)
+                    continue
             if existing or notebook in notebooks:
                 owner = existing or notebooks[notebook]
                 if owner["project_id"] == project_id:

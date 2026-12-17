@@ -10,9 +10,9 @@ import time
 
 from batch_manager import AccountBlocked, JobBlocked, ControlFailure, CONTROL_ERRORS
 from download_manager import existing_result, TRANSFER_TIMEOUT_SECONDS
-from notebook_workflow import notebook_url
+from notebook_workflow import notebook_url, source_evidence
 
-ADAPTER = "notebook-v2"
+ADAPTER = "notebook-v3"
 ERRORS = {
     "approval": "No current Start Batch click in this dashboard. Reload the Companion and approve again.",
     "mismatch": "Notebook account changed or is not visible. Verify the intended workspace again.",
@@ -53,7 +53,7 @@ class Channel:
                 return command
         return None
 
-    async def call(self, settings, page, operation, **args):
+    async def call(self, settings, page, operation, *, record_stages=None, **args):
         if settings["selection_revision"] != self.revision or time.monotonic() - self.seen > 25:
             raise AccountBlocked("Workspace disconnected or changed. Reconnect and verify the account.")
         self.restrict = settings.get("_restrict")
@@ -61,7 +61,7 @@ class Channel:
         future = asyncio.get_running_loop().create_future()
         self.pending[key] = future
         timeout = TRANSFER_TIMEOUT_SECONDS + 30 if operation == "download" else settings["navigation_ms"] / 1000 + 20
-        self.delivery.put_nowait(dict(id=key, page=page, operation=operation, args=args,
+        self.delivery.put_nowait(dict(id=key, page=page, operation=operation, args=args, trace=True,
                                       email=settings["verified_account"], deadline=int((time.time() + timeout) * 1000)))
         try:
             result = await asyncio.wait_for(future, timeout)
@@ -69,11 +69,15 @@ class Channel:
             raise AccountBlocked("Companion timed out. Check the existing notebook before any retry.") from None
         finally:
             self.pending.pop(key, None)
+        if record_stages and result.stages:
+            record_stages(*result.stages)
         if result.error:
             if result.error in CONTROL_ERRORS or result.error == "control":
                 raise ControlFailure(operation, result.error, result.candidates, result.phase)
             error = AccountBlocked if result.error in {"capacity", "quota", "weekly", "general", "mismatch", "restricted", "closed", "approval"} else JobBlocked
             raise error(ERRORS.get(result.error, ERRORS["control"]))
+        if operation == "video" and result.generating:
+            return None
         return result.value
 
 
@@ -108,13 +112,16 @@ def publish_transfer(name, target):
 
 
 class CompanionPage:
+    optional_notebook_title = True
+    record_stages = None
+
     def __init__(self, settings):
         self.settings = settings
         self.page = secrets.token_hex(16)
         self.url = None
 
     async def call(self, operation, **args):
-        return await self.settings["_channel"].call(self.settings, self.page, operation, url=self.url, **args)
+        return await self.settings["_channel"].call(self.settings, self.page, operation, record_stages=self.record_stages, url=self.url, **args)
 
     async def prepare_create(self):
         await self.call("home")
@@ -143,7 +150,11 @@ class CompanionPage:
         await self.call("submitSource", source=self.source, route=self.route)
 
     async def verify_source(self, url):
-        return await self.call("verifySource", source=url) == "verified"
+        self.source = url
+        result = await self.call("verifySource", source=url)
+        evidence = source_evidence(result)
+        self.source_ids = dict(zip(("selectedSourceId", "registeredSourceId"), evidence or ()))
+        return evidence is not None
 
     async def has_video(self):
         value = await self.call("hasVideo")
@@ -156,10 +167,12 @@ class CompanionPage:
 
     async def prepare_short(self, prompt):
         self.prompt = prompt
-        await self.call("prepareShort", prompt=prompt)
+        self.customization = dict(prompt=prompt, **getattr(self, "source_ids", {}), source=self.source, language=getattr(self, "video_language", None),
+                                  later=bool(self.settings.get("generate_later")))
+        await self.call("prepareShort", **self.customization)
 
     async def submit_generation(self):
-        await self.call("generateLater" if self.settings.get("generate_later") else "generate", prompt=self.prompt)
+        await self.call("generateLater" if self.settings.get("generate_later") else "generate", **self.customization)
 
     async def wait_video(self, generating, gate, *, existing_only=False, expected_title=None):
         limit = self.settings["navigation_ms"]/1000 if existing_only else self.settings["generation_seconds"]
@@ -171,7 +184,8 @@ class CompanionPage:
             title = await self.call("video", title=expected_title)
             if title:
                 return title
-            generating()
+            if title is None:
+                generating()
             await asyncio.sleep(2)
         return None
 

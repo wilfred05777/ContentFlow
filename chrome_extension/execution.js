@@ -1,4 +1,5 @@
 ﻿"use strict";
+const executionProtocol = "notebook-v3";
 const taskTabs = new Map();
 const transfers = new Map();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));

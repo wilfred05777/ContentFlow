@@ -170,3 +170,78 @@ def test_local_edits_and_read_only_refresh_conflict(tmp_path, monkeypatch):
         row, = request(base, PATH + f'quick/{reset["id"]}/records')["records"]
         assert row["kind"] == "eligible" and row["inputs"]["source_url"] == "https://example.com/new"
         assert request(base, "state")["jobs"] == []
+
+
+def test_external_completion_on_refresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    app = create_app(tmp_path / "test.db", live=True)
+    rows = [["Blog keyword", "Blog URL", "Sequence", "Prompt", "Edited video", "Notebook", "Location"],
+            ["First", "https://example.com/31", "31", "  Original  ", "", "", "Studio"],
+            ["Next", "https://example.com/32", "32", "Next prompt", "", "", ""]]
+
+    def sheet():
+        return worksheet("Reels FBE", rows) | {"gid": 7}
+
+    with local_server(app) as base:
+        url = "https://docs.google.com/spreadsheets/d/example123/edit"
+        source = workspace_api.register_google(app.state.store, 1, url, "Workbook", [sheet()])["id"]
+        assert len(preview(base, params(source))["sequences_by_row"]) == 2
+        rows[1][4] = "https://drive.google.com/file/d/example/view"
+        monkeypatch.setattr(workspace_api, "fetch_worksheets", lambda *_: ("Workbook", [sheet()]))
+        assert request(base, PATH + f"quick/source/{source}/0/refresh", {})["changed"] == 1
+        plan = preview(base, params(source))
+        assert plan["sequences_by_row"] == {"3": "32"}
+        path = PATH + f"quick/{plan['id']}/"
+        record, = request(base, path + "records?status=external")["records"]
+        assert record["metadata"] == {"video_url": rows[1][4], "location": "Studio"}
+        with pytest.raises(HTTPError):
+            request(base, path + "run", {"rows": [2], "live_approval": True})
+        info = request(base, PATH + "production")
+        assert info["counts"]["external"] == info["progress"]["remaining"] == 1
+        assert not info["counts"]["downloaded"] and not app.state.store.jobs(1)
+        from production import job_has_external_video
+        store = app.state.store
+        store.import_records(1, [dict(record_id="2", sequence="31", blog_keyword="First",
+                                      blog_url=rows[1][1], prompt=rows[1][3])])
+        with store.transaction() as db:
+            db.execute("UPDATE production_records SET job_id=1 WHERE source_id=? AND physical_row=2", (source,))
+            assert job_has_external_video(db, 1)
+        linked, = request(base, PATH + "production?status=external")["rows"]
+        assert linked["status"] == "pending" and "downloaded" not in linked["tags"]
+
+
+def test_external_link_allows_explicit_existing_download_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    with local_server(create_app(tmp_path / "demo.db")) as base:
+        csv = (b"Topic,Blog URL,Sequence,Prompt,Video URL,Notebook URL\n"
+               b"Topic,https://example.com/article,12,Prompt,https://example.com/movie,"
+               b"https://notebook.google.com/notebook/abc-123\n")
+        with urlopen(upload_url(base, 1, "Records.csv", csv), timeout=5) as response:
+            source = json.load(response)["id"]
+        sheet = request(base, PATH + f"quick/source/{source}")["worksheets"][0]
+        assert sheet["suggested"]["source_url"] == "B"
+        assert not preview(base, params(source))["sequences_by_row"]
+        config_data = params(source, operation="queue_download", columns={"sequence": "C", "notebook_url": "F"})
+        assert preview(base, config_data)["sequences_by_row"] == {"2": "12"}
+
+
+def test_reported_fbe_completion_uses_sequence_not_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    app = create_app(tmp_path / "test.db", live=True)
+    rows = [["Blog keyword", "Blog URL", "Sequence", "Prompt", "Edited video", "Notebook", "Location"],
+            ["Unfinished", "https://example.com/34", "34", "Exact prompt"],
+            ["Completed", "https://example.com/15", "15", "Original", "https://drive.google.com/file/d/example/view"]]
+    with local_server(app) as base:
+        source = workspace_api.register_google(app.state.store, 1,
+            "https://docs.google.com/spreadsheets/d/example123/edit", "Book",
+            [worksheet("Reels FBE", rows) | {"gid": 7}])["id"]
+        plan = preview(base, params(source))
+        assert plan["sequences_by_row"] == {"2": "34"}
+        external, = request(base, PATH + "production?status=external")["rows"]
+        assert external["sequence"] == "15" and external["external_video"]
+        stale = [rows[0], rows[2][:4], rows[1]]
+        copy = workspace_api.register_google(app.state.store, 1,
+            "https://docs.google.com/spreadsheets/d/example456/edit", "Copy",
+            [worksheet("Reels FBE", stale) | {"gid": 8}])["id"]
+        assert preview(base, params(copy))["sequences_by_row"] == {"3": "34"}
+        assert not app.state.store.jobs(1)

@@ -4,6 +4,7 @@ let recordPage = null, recordRequest = 0, recordSearchTimer;
 let renderedGroupKey = "";
 
 function recordStatus(record) {
+  if (record.external) return "Completed externally" + (record.job ? " / " + jobLabel(record.job.status) : "");
   if (!record.job) return {eligible: "Eligible", registered: "Registered", invalid: "Invalid"}[record.kind];
   return record.job.status === "blocked" ? "Blocked" : jobLabel(record.job.status);
 }
@@ -180,7 +181,7 @@ function drawExecutionGroups() {
     ["Project", quickPlan.project_name + " (" + quickPlan.project_prefix + ")"],
     ["Spreadsheet", quickPlan.source], ["Worksheet", quickPlan.worksheet],
     ["Notebook account", workspaceMode() ? $("workspace-email").textContent || "Unverified workspace" : state.live ? (quickPlan.verified ? quickPlan.verified_account : "Verification required") : "Demo"],
-    ["Connection", status], ["Sequences", sequences.join(", ")],
+    ["Connection", status], ["Execution readiness", workspaceMode() ? $("workspace-readiness").textContent : $("quick-policy").textContent], ["Sequences", sequences.join(", ")],
     ["Timing", quickPlan.quick.generate_later ? "Generate later only" : "Standard"], ["Batch size", size], ["Filename", pattern],
     ["Validation", quickPicked.size + " eligible selections. " + (recordPage?.totals.invalid || 0) + " invalid and " +
       (recordPage?.totals.registered || 0) + " registered records excluded."]
@@ -381,6 +382,7 @@ $("record-source-refresh").onclick = perform(async () => {
   } finally {
     sourceRefreshing = false;
     control.disabled = false;
+    refreshVerifiedPlan();
     updateQuickStart();
   }
 });

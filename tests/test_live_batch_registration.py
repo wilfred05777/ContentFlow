@@ -51,7 +51,8 @@ def project_preview(base, size=1, concurrency=1):
 
 
 def wait_for_batch(store, batch, expected="finished"):
-    deadline = time.monotonic() + 8
+    # Ten sequential jobs persist each checkpoint and validate each MP4 on disk.
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         status = store.rows("SELECT status FROM batches WHERE id=?", (batch,))[0]["status"]
         if status != "running":

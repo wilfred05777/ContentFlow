@@ -1,6 +1,6 @@
 "use strict";
 
-const productionLabel = value => ({ready: "Ready", unmapped: "Needs mapping", invalid: "Review required"}[value] || jobLabel(value));
+const productionLabel = value => ({external: "Completed externally", completed: "Completed (downloaded and validated locally)", video_ready: "Generated", ready: "Ready", unmapped: "Needs mapping", invalid: "Review required"}[value] || jobLabel(value));
 let productionRequest = 0, productionPage = 1;
 const productionFilters = {worksheet: "sheet", account: "profile", batch: "batch", day: "day", status: "status"};
 
@@ -25,12 +25,12 @@ async function loadProduction(reset = false, page = 1) {
     setOptions($("prod-status"), [["", "All statuses"], ...data.statuses.map(v => [v, productionLabel(v)])], params.get("status"));
     const labels = {total: "Records", ready: "Eligible", running: "Active jobs", generating: "Generating"};
     $("prod-counts").replaceChildren(...Object.entries(data.counts).map(([k, n]) =>
-      node("p", (labels[k] || jobLabel(k)) + " · " + n)));
+      node("p", (labels[k] || productionLabel(k)) + " · " + n)));
     $("prod-counts").append(...Object.entries(data.progress).map(([k,n]) => node("p", ({ready_to_download:"Ready to download",queued:"Queued",remaining:"Remaining",completion:"Completion"})[k] + " " + n)));
-    $("prod-note").textContent = data.counts.total ? data.counts.completed + " of " + data.counts.total +
+    $("prod-note").textContent = data.counts.total ? data.counts.total - data.progress.remaining + " of " + data.counts.total +
       " completed. Preview unmapped worksheets in Quick Start to configure their columns." : "No matching production records.";
     $("prod-rows").replaceChildren(...data.rows.map(j => row(j.sequence, j.blog_keyword, j.worksheet,
-      j.physical_row, j.account, j.batch_id, productionLabel(j.status), j.actual, j.downloaded_at)));
+      j.physical_row, j.account, j.batch_id, productionLabel(j.status) + ((j.external_video || j.manual_completion) && j.status !== "external" ? " / Completed externally" : ""), j.actual, j.downloaded_at)));
     $("prod-export").href = "/api/" + endpoint + "&export=true";
     productionPage = data.page;
     $("prod-page").textContent = data.page + " of " + data.pages;

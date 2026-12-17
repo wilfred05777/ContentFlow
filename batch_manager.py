@@ -20,7 +20,20 @@ class JobBlocked(Exception):
 
 
 CONTROL_ERRORS = {
-    "generate": "Generate button unavailable or ambiguous.",
+    "sourceTitle": "No unique imported website title was available in Sources.",
+    "sourceGuide": "The imported title was clicked but Source guide did not open.",
+    "guideIdentity": "Source guide did not expose the approved original website URL.",
+    "guideContent": "Source guide did not finish loading its summary and article.",
+    "focus": "Custom topic was not selected or a suggested topic took over.",
+    "generate": "Generate now is missing, disabled or ambiguous. Review the customization dialog.",
+    "customize": "No unique customization control for Video Overview in Studio. Default generation was not clicked.",
+    "dialog": "The Customize Video Overview dialog did not open or its heading could not be verified.",
+    "sourceSelection": "The mapped website is not the only verified selected source. Review the Sources panel.",
+    "language": "The requested video language could not be confirmed.",
+    "producerNotes": "Review producer notes could not be confirmed off.",
+    "topic": "The editable Custom topic field was not found uniquely inside Video Overview.",
+    "existingVideo": "An artifact appeared before submission. Resume this notebook to reconcile it.",
+    "promptChanged": "The entire original prompt was not preserved. No generation click was issued.",
     "generateLater": "Generate later button unavailable or ambiguous.",
     "rename": "Notebook title field unavailable or ambiguous.",
     "sourcePanel": "Sources panel not found or ambiguous.",
@@ -173,12 +186,16 @@ class BatchManager:
                     if path.parent != directory or not path.name.startswith(f'{job["sequence"]}-{project["prefix"]}-'):
                         raise ValueError("Saved job output differs from the project. Review the original job.")
         if self.live:
+            from quick_video import linked_sequences
+            linked = linked_sequences(db, project_id, snapshot["worksheet"]) if snapshot and snapshot.get("worksheet") else set()
             for job_id in ids:
-                pending = db.execute("""SELECT j.checkpoint, w.action FROM jobs j
+                pending = db.execute("""SELECT j.checkpoint, j.sequence_key, w.action FROM jobs j
                     LEFT JOIN workflow_jobs w ON w.job_id=j.id WHERE j.project_id=? AND j.id=?""",
                     (project_id, job_id)).fetchone()
                 if pending and pending["action"] != "queue_download" and pending["checkpoint"] in {
                         "pending", "notebook_created", "source_intent", "source_verified"}:
+                    if pending["sequence_key"] in linked:
+                        raise ValueError("External video linked. Review this job before generation.")
                     require_generation(db, settings["verified_account"])
         # A missing registered output permits only a return to its saved artifact.
         for job_id in ids:
@@ -334,6 +351,21 @@ class BatchManager:
         def save(status, checkpoint=None, **fields):
             self.store.transition(job_id, status, checkpoint=checkpoint, **fields)
 
+        def events(*names):
+            with self.store.transaction() as db:
+                for name in names:
+                    self.store._event(db, name, job_id, self.batch_id)
+
+        imported = False
+        def record_stages(*names):
+            nonlocal imported
+            if "source_title_found" in names or "source_guide_opened" in names:
+                imported = True
+                events("source_imported", *names)
+            else:
+                events(*names)
+
+        page.record_stages = record_stages
         save("validating", attempts=job["attempts"] + 1)
         notebook = job["notebook_url"]
         workflow_jobs = self.store.rows("SELECT action,record FROM workflow_jobs WHERE job_id=?", (job_id,))
@@ -353,14 +385,24 @@ class BatchManager:
                 raise JobBlocked("The intended completed artifact could not be uniquely verified.")
             await self.save_video(job, project, page, settings, title, save)
             return
+        def check_external():
+            from production import job_has_external_video
+            with self.store.transaction() as db:
+                if job_has_external_video(db, job_id):
+                    raise JobBlocked("External video linked. Review the worksheet and existing notebook before generation.")
+
+        if stage in {"pending", "notebook_created", "source_intent", "source_verified"}:
+            check_external()
         if notebook:
             open_notebook = page.open
             if stage == "pending" and not self.live:
                 open_notebook = getattr(page, "open_existing", open_notebook)
             await open_notebook(notebook)
-            if stage == "pending":
+            if stage in {"pending", "source_verified"}:
                 if not await page.verify_source(job["blog_url"]):
                     raise JobBlocked("The supplied notebook does not show the exact source. Verify it manually before generation.")
+                if not imported:
+                    events("source_imported")
                 save("source_verified", "source_verified")
                 stage = "source_verified"
         elif stage != "pending":
@@ -392,6 +434,8 @@ class BatchManager:
         if stage == "source_intent":
             if not await page.verify_source(job["blog_url"]):
                 raise JobBlocked("Source outcome is uncertain. Verify the imported URL in the existing notebook.")
+            if not imported:
+                events("source_imported")
             save("source_verified", "source_verified")
             stage = "source_verified"
 
@@ -401,16 +445,26 @@ class BatchManager:
                 if await page.has_video():
                     save("generating", "generation_intent", video_status="existing_artifact")
                     return
-                await page.rename(f"{job['sequence']}-{project['prefix']}")
+                if self.live:
+                    page.video_language = settings.get("video_language") or ("English" if project["prefix"] == "FBE" else None)
+                if not getattr(page, "optional_notebook_title", False):
+                    await page.rename(f"{job['sequence']}-{project['prefix']}")
                 await page.prepare_short(job["prompt"])
                 await page.check_account(generating=True)
                 if self.account_block:
                     raise JobBlocked(self.account_block)
-                save("generation_submitted", "generation_intent", video_status="submission_unconfirmed")
+                check_external()
+                await self.gate.wait()
+                if self.account_block:
+                    raise JobBlocked(self.account_block)
+                save("awaiting_artifact", "generation_intent", video_status="submission_unconfirmed")
                 await page.submit_generation()
-                save("generation_submitted", "generation_submitted", video_status="submitted")
+                events("generate_later_clicked" if settings.get("generate_later") else "generate_now_clicked")
+                return True
 
-            await self.mutate(settings, generate)
+            submitted = await self.mutate(settings, generate)
+        else:
+            submitted = False
 
         await self.gate.wait()
         if stage in {"video_ready", "downloading", "downloaded"}:
@@ -418,13 +472,22 @@ class BatchManager:
         else:
             observed_generating = False
 
+            def confirm():
+                nonlocal submitted
+                if submitted:
+                    save("generation_submitted", "generation_submitted", video_status="submitted")
+                    submitted = False
+
             def generating():
                 nonlocal observed_generating
+                confirm()
                 if not observed_generating:
                     save("generating", video_status="generating")
                     observed_generating = True
 
             title = await page.wait_video(generating, self.gate)
+            if title:
+                confirm()
         if not title:
             raise JobBlocked("No uniquely identified video is ready. Existing submission will not be repeated.")
         await self.save_video(job, project, page, settings, title, save)

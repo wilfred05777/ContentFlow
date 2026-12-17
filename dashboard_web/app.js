@@ -49,6 +49,7 @@ function perform(action) {
 
 function show(view) {
   if (view === "production") loadProduction(true);
+  if (view === "quick" && workspaceMode() && typeof pollWorkspace === "function") pollWorkspace();
   const menuWasOpen = $("dashboard-nav").hasAttribute("data-open");
   document.querySelectorAll("main section").forEach(section => section.hidden = section.id !== view);
   (view === "quick" ? $("quick-project-slot") : document.querySelector("main header")).prepend($("project-label"));
@@ -145,10 +146,20 @@ function selectionUI() {
 function active() { return ["running", "paused"].includes(state.batch?.status); }
 
 const jobLabels = {
+  web_search_submitted: "Web search submitted", source_imported: "Source imported",
+  source_title_found: "Source title found", source_title_clicked: "Source title clicked",
+  source_guide_opened: "Source guide opened", video_overview_found: "Video Overview found",
+  video_overview_clicked: "Video Overview clicked", short_selected: "Short selected",
+  custom_topic_found: "Custom topic found", video_overview_located: "Video Overview located",
+  customization_opened: "Customization dialog opened", short_verified: "Short format verified",
+  custom_topic_located: "Custom topic located", prompt_inserted: "Prompt inserted",
+  prompt_verified: "Prompt verified", generate_now_available: "Generate now available",
+  generate_now_clicked: "Generate now clicked", generation_confirmed: "Generation submission confirmed",
+  generate_later_available: "Generate later available", generate_later_clicked: "Generate later clicked",
   pending: "Pending", queued: "Queued", opening_notebook: "Opening notebook", notebook_created: "Notebook created",
   running: "Running", paused: "Paused", blocked: "Blocked",
-  source_importing: "Importing source", source_verified: "Source ready", generation_submitted: "Generation submitted",
-  generating: "Generating", video_ready: "Video ready", downloading: "Downloading", validating: "Validating",
+  source_importing: "Importing source", source_verified: "Source verified", awaiting_artifact: "Waiting for submission confirmation", generation_submitted: "Generation submitted",
+  generating: "Generating", video_ready: "Generated", downloading: "Downloading", validating: "Validating",
   validating_video: "Validating MP4", downloaded: "Downloaded", completed: "Completed", failed: "Failed",
   cancelled: "Cancelled", submission_unconfirmed: "Submission unconfirmed", submitted: "Submitted",
   ready: "Video ready", validated: "Validated"
@@ -273,7 +284,7 @@ function render() {
     ["Saved workflows", state.metrics.workflows],
     ["Imported jobs", state.jobs.length],
     ["Pending jobs", state.jobs.filter(job => job.status === "pending").length],
-    ["Active generations", state.jobs.filter(job => ["generation_submitted", "generating"].includes(job.status)).length],
+    ["Active generations", state.jobs.filter(job => ["awaiting_artifact", "generation_submitted", "generating"].includes(job.status)).length],
     ["Completed downloads", state.downloads.length],
     ["Failed jobs", state.jobs.filter(job => job.status === "failed").length],
     ["Blocked jobs", state.jobs.filter(job => job.status === "blocked").length]
@@ -283,6 +294,9 @@ function render() {
   const resolved = batchJobs.filter(job => ["completed", "failed", "blocked", "cancelled"].includes(job.status)).length;
   $("progress").textContent = batchJobs.length ? `${resolved} of ${batchJobs.length} resolved for this project` : "No jobs in the current batch for this project.";
   $("jobs-progress").textContent = $("progress").textContent;
+  $("quick-progress").textContent = $("progress").textContent +
+    " | Validated downloads: " + state.downloads.length +
+    " | Files needing review: " + state.unavailable_downloads.length;
   document.querySelectorAll("[data-batch]").forEach(button => {
     button.disabled = (workspaceMode() && !workspaceConnection?.controls) || !projectBatchActive || (button.dataset.batch === "pause" && status === "paused")
       || (button.dataset.batch === "resume" && status !== "paused");
@@ -295,7 +309,7 @@ function render() {
   const totals = [
     ["Pending", ["pending"]], ["Queued", ["queued"]], ["Running", ["validating", "opening_notebook", "notebook_created",
       "source_importing", "source_verified", "video_ready", "downloading", "validating_video", "downloaded"]],
-    ["Generating", ["generating", "generation_submitted"]], ["Completed", ["completed"]],
+    ["Generating", ["awaiting_artifact", "generating", "generation_submitted"]], ["Completed", ["completed"]],
     ["Failed", ["failed"]], ["Blocked", ["blocked"]]
   ];
   $("job-summary").replaceChildren(...totals.map(([label, statuses]) =>
@@ -363,7 +377,7 @@ $("video-dialog").onclose = () => {
 };
 
 function renderEvents() {
-  const formatEvent = event => node("li", [timestamp(event.created_at).textContent, event.previous_status, event.status,
+  const formatEvent = event => node("li", [timestamp(event.created_at).textContent, jobLabel(event.previous_status), jobLabel(event.status),
     event.batch_id && "Batch " + event.batch_id, event.record_id && "Row " + event.record_id,
     event.attempts && "Attempts " + event.attempts,
     event.job_id ? "Job " + event.job_id : "", event.detail].filter(Boolean).join(" · "));

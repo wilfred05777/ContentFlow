@@ -7,7 +7,13 @@ chrome.action.onClicked.addListener(async tab => {
   if (!validDashboard(tab)) return;
   const {instance} = await chrome.storage.local.get("instance");
   if (!instance) await chrome.storage.local.set({instance: crypto.randomUUID().replaceAll("-", "")});
-  await chrome.tabs.sendMessage(tab.id, "paired").catch(() => {});
+  // An extension reload invalidates the old isolated world in already open tabs.
+  try {
+    await chrome.tabs.sendMessage(tab.id, "paired");
+  } catch {
+    if (validDashboard(await chrome.tabs.get(tab.id)))
+      await chrome.scripting.executeScript({target:{tabId:tab.id},files:["dashboard.js"]});
+  }
 });
 
 // This function runs in the isolated world of the tab created by this worker.
@@ -77,20 +83,29 @@ async function report(message, tab) {
     const response = await fetch(dashboard + "api/companion/report", {
       method:"POST", credentials:"omit", redirect:"error", headers, signal:AbortSignal.timeout(10000),
       body:JSON.stringify({session:link.session, instance, email:email || "", ...observation,
-        adapter:"notebook-v2",reply:replies.shift()})
+        extension_version:chrome.runtime.getManifest().version,
+        adapter:typeof executeNotebook === "function" && typeof notebookStep === "function" && typeof executionProtocol === "string" ? executionProtocol : "",
+        reply:replies.shift()})
     });
+    if (response.status === 403 || response.status === 410) return {state:"expired"};
     if (!response.ok) return {state:"error"};
     const data = await response.json();
     if (!link.token) {
       link.token = data.token;
       await chrome.storage.session.set({[slot]:link});
-    } else if (data.token !== link.token) return {state:"error"};
+    } else if (data.token !== link.token) return {state:"expired"};
     active = data.active;
     if (data.command && active && observation.state === "homepage" &&
         email?.toLowerCase() === observation.notebook?.toLowerCase() && data.command.email === email.toLowerCase()) {
       const command = data.command;
       if (!Number.isInteger(data.batch) || link.batch !== data.batch) {
-        const grant = (await chrome.storage.session.get(permission))[permission];
+        // A heartbeat can receive the first command while the trusted click
+        // is still persisting its grant. Never retry the command itself.
+        let grant = (await chrome.storage.session.get(permission))[permission];
+        for (let attempt = 0; attempt < 5 && grant?.session !== link.session; attempt++) {
+          await sleep(100);
+          grant = (await chrome.storage.session.get(permission))[permission];
+        }
         if (!Number.isInteger(data.batch) || grant?.session !== link.session || grant.expires < Date.now()) {
           replies.push({id:command.id,error:"approval"});
           continue;

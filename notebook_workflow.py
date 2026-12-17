@@ -23,9 +23,11 @@ ACCOUNT_NAME = re.compile(r"^Google Account(?:\s|:)", re.I)
 EMAIL_ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
-async def visible_account(page, timeout=None):
-    control = page.get_by_role("button", name=ACCOUNT_NAME).or_(
-        page.get_by_role("link", name=ACCOUNT_NAME)).filter(visible=True)
+async def visible_account(page, timeout=None, *, allow_modal=False):
+    masked = allow_modal and bool(await page.locator('dialog[open], [role=dialog][aria-modal=true]').filter(visible=True).count())
+    options = {"include_hidden": True} if masked else {}
+    control = page.get_by_role("button", name=ACCOUNT_NAME, **options).or_(
+        page.get_by_role("link", name=ACCOUNT_NAME, **options)).filter(visible=True)
     if timeout:
         try:
             await control.first.wait_for(state="visible", timeout=timeout)
@@ -53,6 +55,12 @@ def notebook_identity(url):
     return urlsplit(canonical).path.lower() if canonical else None
 
 
+def source_evidence(result):
+    """Only accept the adapter's bounded source IDs, scoped to this page and URL."""
+    match = re.fullmatch(r"verified(?::([\w-]{0,128}):([\w-]{0,128}))?", result or "", re.ASCII)
+    return match.groups("") if match else None
+
+
 async def unique(locator, label, timeout):
     visible = locator.filter(visible=True)
     try:
@@ -65,6 +73,9 @@ async def unique(locator, label, timeout):
 
 
 class NotebookPage:
+    optional_notebook_title = True
+    record_stages = None
+
     def __init__(self, page, settings):
         self.page = page
         self.settings = settings
@@ -94,7 +105,7 @@ class NotebookPage:
         if approved and urlsplit(self.page.url).scheme != "https":
             raise AccountBlocked("Notebook identity requires a secure Google page.")
         if approved:
-            observed = await visible_account(self.page, min(self.timeout, 8000))
+            observed = await visible_account(self.page, min(self.timeout, 8000), allow_modal=True)
             if not observed or observed != approved.casefold():
                 raise AccountBlocked(
                     f"Notebook account missing or different. Expected {approved}. "
@@ -137,14 +148,16 @@ class NotebookPage:
         if not self.expected_notebook:
             raise JobBlocked("Existing notebook identity could not be confirmed.")
 
-    async def source_step(self, operation, url, route=None):
+    async def source_step(self, operation, url, route=None, **options):
         # Use the same state machine as the Companion, alongside Playwright identity checks.
         await self.check_account()
         script = Path(__file__).with_name("chrome_extension").joinpath("notebook.js").read_text(encoding="utf-8-sig")
-        command = dict(operation=operation, email=self.settings["verified_account"],
-                       args=dict(source=url, url=notebook_url(self.page.url), route=route))
+        command = dict(operation=operation, trace=True, email=self.settings["verified_account"],
+                       args=dict(source=url, url=notebook_url(self.page.url), route=route, **options))
         result = await asyncio.wait_for(self.page.evaluate(
             "command => { " + script + "\nreturn notebookStep({...command,deadline:Date.now()+26500}); }", command), 30)
+        if self.record_stages and result.get("stages"):
+            self.record_stages(*result["stages"])
         if result.get("error"):
             code = result["error"]
             if code in {"quota","weekly","general","capacity","mismatch","restricted","closed"}:
@@ -164,7 +177,11 @@ class NotebookPage:
         await self.source_step("submitSource", self.source_url, self.source_route)
 
     async def verify_source(self, url):
-        return await self.source_step("verifySource", url) == "verified"
+        self.source_url = url
+        result = await self.source_step("verifySource", url)
+        evidence = source_evidence(result)
+        self.source_ids = dict(zip(("selectedSourceId", "registeredSourceId"), evidence or ()))
+        return evidence is not None
 
     async def rename(self, prefix):
         field = await unique(self.page.get_by_role("textbox", name=re.compile(r"^Notebook title$", re.I)),
@@ -175,32 +192,13 @@ class NotebookPage:
             await field.press("Enter")
 
     async def prepare_short(self, prompt):
-        studio = self.page.get_by_role("region", name="Studio", exact=True).or_(
-            self.page.get_by_role("complementary", name="Studio", exact=True),
-        )
-        customize = await unique(studio.get_by_role("button", name=re.compile(r"^(?:Customi[sz]e|Edit) Video Overview$", re.I)),
-                                 "Customize Video Overview", self.timeout)
-        await customize.click()
-        panel = await unique(self.page.get_by_role("dialog", name=re.compile(r"Video Overview", re.I)),
-                             "Video Overview customization dialog", self.timeout)
-        short = await unique(panel.get_by_role("radio", name="Short", exact=True), "Short format", self.timeout)
-        await short.check()
-        if not await short.is_checked():
-            raise JobBlocked("Short format could not be confirmed.")
-        topic = await unique(panel.get_by_role("textbox", name=re.compile(r"^(?:Customi[sz]ed topic|Custom instructions|What should the AI hosts focus on.*)$", re.I)),
-                             "Customised topic", self.timeout)
-        await topic.fill(prompt)
-        if await topic.input_value() != prompt:
-            raise JobBlocked("The interface did not preserve the exact prompt.")
-        action = "Generate later" if self.settings.get("generate_later") else "Generate"
-        self.generate_button = await unique(panel.get_by_role("button", name=action, exact=True), action, self.timeout)
-        self.customization = (short, topic, prompt)
+        self.customization = dict(prompt=prompt, **getattr(self, "source_ids", {}), language=getattr(self, "video_language", None),
+                                  later=bool(self.settings.get("generate_later")))
+        await self.source_step("prepareShort", self.source_url, **self.customization)
 
     async def submit_generation(self):
-        short, topic, prompt = self.customization
-        if not await short.is_checked() or await topic.input_value() != prompt or await self.has_video():
-            raise JobBlocked("Short, prompt or artifact changed. Inspect this notebook before continuing.")
-        await self.generate_button.click(timeout=self.timeout)
+        action = "generateLater" if self.customization["later"] else "generate"
+        await self.source_step(action, self.source_url, **self.customization)
 
     def artifacts(self):
         return self.page.locator(ARTIFACTS).filter(
