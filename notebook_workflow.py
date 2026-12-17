@@ -103,8 +103,14 @@ class NotebookPage:
                 )
         if (creating or approved) and await self.page.get_by_text(NOTEBOOK_LIMIT).filter(visible=True).count():
             raise AccountBlocked("Notebook capacity reached for this account. Review capacity in Gemini Notebook before retrying.")
-        if (generating or approved) and await self.page.get_by_text(VIDEO_LIMIT).filter(visible=True).count():
-            raise AccountBlocked("Video generation quota reached. Wait for the service to restore availability.")
+        if generating or approved:
+            from availability import LIMITS
+            notices = self.page.get_by_text(re.compile("|".join(LIMITS.values()), re.I)).filter(visible=True)
+            if await notices.count():
+                if self.settings.get("_restrict"):
+                    self.settings["_restrict"](await notices.first.inner_text(timeout=self.timeout))
+                if generating or creating:
+                    raise AccountBlocked("Video generation quota reached. Wait for the service to restore availability.")
 
     async def prepare_create(self):
         await self.navigate(NOTEBOOK_URL)
@@ -189,11 +195,15 @@ class NotebookPage:
         await topic.fill(prompt)
         if await topic.input_value() != prompt:
             raise JobBlocked("The interface did not preserve the exact prompt.")
-        self.generate_button = await unique(panel.get_by_role("button", name="Generate", exact=True),
-                                            "Generate", self.timeout)
+        action = "Generate later" if self.settings.get("generate_later") else "Generate"
+        self.generate_button = await unique(panel.get_by_role("button", name=action, exact=True), action, self.timeout)
+        self.customization = (short, topic, prompt)
 
     async def submit_generation(self):
-        await self.generate_button.click()
+        short, topic, prompt = self.customization
+        if not await short.is_checked() or await topic.input_value() != prompt or await self.has_video():
+            raise JobBlocked("Short, prompt or artifact changed. Inspect this notebook before continuing.")
+        await self.generate_button.click(timeout=self.timeout)
 
     def artifacts(self):
         return self.page.locator(ARTIFACTS).filter(
@@ -211,7 +221,7 @@ class NotebookPage:
                 now = asyncio.get_running_loop().time()
                 await gate.wait()
                 deadline += asyncio.get_running_loop().time() - now
-            await self.check_account(generating=not existing_only)
+            await self.check_account()
             if existing_only and expected_title:
                 exact = artifact_rows(self.page, expected_title)
                 if await exact.count() > 1:
@@ -322,7 +332,7 @@ async def live_session(settings):
         deadline = asyncio.get_running_loop().time() + settings["navigation_ms"] / 1000
         while True:
             state = await interface_state(first)
-            if state in {"ready", "authenticated_homepage"}:
+            if state in {"ready", "authenticated_homepage", "VIDEO_QUOTA_REACHED"}:
                 break
             if state != "unknown" or asyncio.get_running_loop().time() >= deadline:
                 await session_page.check_account()

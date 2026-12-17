@@ -14,13 +14,20 @@ async function notebookStep(command) {
   const named = (selector, regex, root) => one(all(selector,root).filter(el => regex.test(label(el))));
   const fail = code => { throw new Error(code); };
   const deadline = Math.min(command.deadline - 1500, Date.now() + 25000);
+  let limit = "";
   function guard() {
     if (Date.now() > deadline) fail("control");
     if (!["https://notebook.google.com","https://notebooklm.google.com"].includes(location.origin) ||
         location.pathname.replace(/\/$/,"") !== (a.url ? new URL(a.url).pathname.replace(/\/$/,"") : "")) fail("closed");
     const text = document.body?.innerText || "";
     if (/maximum number of notebooks|notebook limit reached/i.test(text)) fail("capacity");
-    if (/video (overview|generation) (quota|limit) (has been )?reached|(?:reached|exceeded) (your|the) (daily )?(limit|quota) for video/i.test(text)) fail("quota");
+    const writing = !["open","video","download"].includes(op);
+    const notice = text.match(/(?:weekly (?:AI )?(?:usage )?|AI usage |video (?:overview|generation) )(?:quota|limit) (?:has been )?reached|(?:reached|exceeded) (?:your|the) (?:daily )?(?:limit|quota) for video/i);
+    const reset = text.match(/(?:resets?|try again)(?: at| on)?\s+\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d)?(?:Z|[+-]\d\d:\d\d)/i);
+    if (notice) limit = notice[0] + (reset ? " " + reset[0] : "");
+    if (writing && /weekly (AI )?(usage )?(limit|quota) (has been )?reached/i.test(text)) fail("weekly");
+    if (writing && /AI usage (limit|quota) (has been )?reached/i.test(text)) fail("general");
+    if (writing && /video (overview|generation) (quota|limit) (has been )?reached|(?:reached|exceeded) (your|the) (daily )?(limit|quota) for video/i.test(text)) fail("quota");
     if (/access denied|account is restricted|verify (that )?you.re human/i.test(text)) fail("restricted");
     const account = named(buttons + ',a,[role="link"]', /^Google Account(?:\s|:)/i);
     const matches = account && label(account).match(/[\w.!#$%&'*+/=?^_`{|}~-]+@[\w.-]+\.[a-z]{2,}/ig);
@@ -96,7 +103,7 @@ async function notebookStep(command) {
         }
         break;
       }
-      case "prepareShort": case "generate": {
+      case "prepareShort": case "generateLater": case "generate": {
         if (op === "prepareShort") {
           if (cards().length) fail("video");
           const studio = await wait(() => named('aside,[role="region"],[role="complementary"],section',/^Studio$/i));
@@ -108,9 +115,9 @@ async function notebookStep(command) {
         const topic = await wait(() => named("input,textarea",/^Customi[sz]ed topic$/i,panel));
         if (op === "prepareShort") fill(topic,a.prompt);
         if (!(short.checked || short.getAttribute("aria-checked") === "true") || topic.value !== a.prompt) fail("prompt");
-        if (op === "generate") {
+        if (op === "generate" || op === "generateLater") {
           if (cards().length) fail("video");
-          click(named(buttons,/^Generate$/i,panel));
+          click(named(buttons,op === "generateLater" ? /^Generate later$/i : /^Generate$/i,panel));
         }
         break;
       }
@@ -118,10 +125,10 @@ async function notebookStep(command) {
         const rows = cards().filter(row => !a.title || exact(row));
         if (rows.length > 1 || /generation failed|failed to generate/i.test(rows[0]?.innerText || "")) fail("video");
         const row = rows[0];
-        if (!row || /^(Generating|Processing|In progress|Queued)/im.test(row.innerText)) return {value:""};
+        if (!row || /^(Generating|Processing|In progress|Queued)/im.test(row.innerText)) return {value:"", ...(limit && {limit})};
         const title = a.title || one(all('h1,h2,h3,h4,h5,h6,[role="heading"]',row)
           .map(el => el.innerText.trim()).filter(t => t && !/^Video Overview$/i.test(t)));
-        return {value:title && all(buttons,row).some(el => /^(Play|Download|More)( video( overview)?| options| actions)?$/i.test(label(el)) ||
+        return {...(limit && {limit}), value:title && all(buttons,row).some(el => /^(Play|Download|More)( video( overview)?| options| actions)?$/i.test(label(el)) ||
           el.getAttribute("aria-haspopup") === "menu") ? title : ""};
       }
       case "download": {
@@ -147,7 +154,7 @@ async function notebookStep(command) {
     }
     return {value:"ok"};
   } catch (error) {
-    return {error:["closed","control","source","video","prompt","download","mismatch","capacity","quota","restricted"]
+    return {...(limit && {limit}), error:["closed","control","source","video","prompt","download","mismatch","capacity","quota","weekly","general","restricted"]
       .includes(error.message) ? error.message : "control"};
   }
 }

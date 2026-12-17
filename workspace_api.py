@@ -44,7 +44,7 @@ def queue_index(db, project_id, snapshot):
     return notebooks, known_rows
 
 
-def enqueue(db, project_id, plan_id, snapshot, *, job_ids=None, index=None):
+def enqueue(db, project_id, plan_id, snapshot, *, job_ids=None, index=None, review=False):
     queue = next((action for action in snapshot["actions"] if action.startswith("queue_")), None)
     if queue is None:
         return {"inserted": 0, "duplicates": 0, "audited": len(snapshot["included"]) + len(snapshot["invalid"])}
@@ -72,6 +72,11 @@ def enqueue(db, project_id, plan_id, snapshot, *, job_ids=None, index=None):
         identity = notebook_identity(canonical)
         if identity and identity in notebooks:
             raise ValueError(f"The notebook for sequence {data['sequence']} is already associated with another job.")
+        if review:
+            if identity:
+                notebooks.add(identity)
+            known_rows.add(record["row"])
+            continue
         try:
             cursor = db.execute(
                 """INSERT INTO jobs(project_id,record_id,sequence,sequence_key,blog_keyword,blog_url,prompt,notebook_url)
@@ -194,6 +199,10 @@ def attach(app):
     def production(project_id: int, worksheet: str = "", account: str = "", day: str = "",
                    batch: str = "", status: str = "", export: bool = False, page: int = 1):
         rows = list(ledger(store(), project_id))
+        from dashboard import validated_download
+        for r in rows:
+            if r["status"] == "completed" and not validated_download(r, live=app.state.manager.live):
+                r.update(status="recovery_required", tags=["recovery_required","manual"])
         selected = [r for r in rows if (not worksheet or r["worksheet"] == worksheet)
                     and (not account or r.get("profile") == account)
                     and (not day or (r.get("downloaded_at") or r.get("updated_at") or "")[:10] == day)
@@ -206,7 +215,14 @@ def attach(app):
                   ("ready", "pending", "running", "generating", "downloaded", "completed", "failed", "blocked")}
         pages = max(1, (len(selected)+49)//50)
         page = min(pages, max(1, page))
-        return dict(counts=dict(total=len(selected), **counts), rows=selected[(page-1)*50:page*50],
+        progress = dict(queued=sum(r["status"] == "queued" for r in selected),
+                        ready_to_download=sum(r["status"] != "completed" and r.get("checkpoint") in
+                                              {"video_ready","downloading","downloaded"} for r in selected),
+                        remaining=len(selected)-counts["completed"],
+                        completion=f"{100*counts['completed']/max(1,len(selected)):.1f}%")
+        accounts = {r["profile"]:r["account"] for r in rows if r.get("profile")}
+        return dict(progress=progress, accounts=[dict(profile=k,account=v) for k,v in accounts.items()],
+                    counts=dict(total=len(selected), **counts), rows=selected[(page-1)*50:page*50],
                     worksheets=sorted({r["worksheet"] for r in rows}), page=page, pages=pages,
                     statuses=sorted({r["status"] for r in rows}), activity=activity(store(), day))
 
@@ -476,6 +492,11 @@ def attach(app):
             snapshot["revision"] = revision
             for record in snapshot["included"] + snapshot["invalid"]:
                 row = record["row"]
+                if quick.metadata:
+                    from datasets import cell
+                    from spreadsheet_reader import column_index
+                    record["metadata"] = {key: cell(sheet, row, column_index(col) + 1)
+                                          for key, col in quick.metadata.items()}
                 if row in changed:
                     record["edited"] = True
                     record["local_values"] = json.loads(changed[row]["changes"])
@@ -504,8 +525,8 @@ def attach(app):
     @app.get("/api/workspace/{project_id}/quick/preset")
     def quick_preset(project_id: int):
         project = store().project(project_id)
-        entries = store().rows("""SELECT snapshot FROM execution_plans WHERE project_id=? AND approved_at IS NOT NULL
-                                  AND json_type(snapshot,'$.quick')='object' ORDER BY rowid DESC LIMIT 1""", (project_id,))
+        entries = store().rows("""SELECT snapshot FROM execution_plans WHERE project_id=?
+                                  AND json_type(snapshot,'$.quick')='object' ORDER BY approved_at IS NOT NULL DESC, rowid DESC LIMIT 1""", (project_id,))
         if entries:
             saved = json.loads(entries[0]["snapshot"])
             try:
@@ -525,6 +546,9 @@ def attach(app):
         recommended = next((index for index, sheet in enumerate(profiles) if sheet["fbe"]), 0)
         with store().transaction() as db:
             others = matching_projects(db, source_id, project_id)
+            for index, mapping in db.execute("SELECT sheet,mapping FROM worksheet_settings WHERE source_id=? AND mapping IS NOT NULL", (source_id,)):
+                if 0 <= index < len(profiles):
+                    profiles[index]["mapping"] = json.loads(mapping)
         return {"worksheets": profiles, "recommended": recommended, "other_projects": others}
 
     @app.post("/api/workspace/{project_id}/quick/preview")
@@ -556,13 +580,13 @@ def attach(app):
 
     @app.get("/api/workspace/{project_id}/quick/{plan_id}/records")
     def quick_records(project_id: int, plan_id: str, page: int = 1, size: int = 25, search: str = "",
-                      status: str = "", eligible_only: bool = False):
+                      status: str = "", eligible_only: bool = False, sort: str = "row"):
         if size not in {10, 25, 50, 100} or page < 1 or len(search) > 200:
             raise ValueError("Choose a valid page, page size, or search.")
         with store().transaction() as db:
             _, snapshot = get_quick_plan(db, project_id, plan_id)
             check_revision(db, project_id, snapshot)
-        return record_page(snapshot, search, status, page, size, eligible_only)
+        return record_page(snapshot, search, status, page, size, eligible_only, sort)
 
     @app.put("/api/workspace/{project_id}/quick/records/{row}")
     def edit_record(project_id: int, row: int, data: RecordEdit):
@@ -624,9 +648,13 @@ def attach(app):
     async def quick_run(project_id: int, plan_id: str, data: RecordSelection):
         return start_selection(project_id, plan_id, data, multiple=True)
 
-    def start_selection(project_id, plan_id, data, *, multiple):
+    @app.post("/api/workspace/{project_id}/quick/{plan_id}/readiness")
+    def readiness(project_id: int, plan_id: str, data: RecordSelection):
+        return start_selection(project_id, plan_id, data, multiple=True, review=True)
+
+    def start_selection(project_id, plan_id, data, *, multiple, review=False):
         manager = app.state.manager
-        if manager.live and not data.live_approval:
+        if manager.live and not review and not data.live_approval:
             raise HTTPException(403, "Explicit approval is required for these live rows.")
         profile = app.state.notebook.selected()
         with store().transaction() as db:
@@ -641,6 +669,8 @@ def attach(app):
                 raise ValueError("The Notebook profile changed. Preview and approve the selected rows again.")
             if snapshot.get("missing_sequences"):
                 raise ValueError("Resolve the missing sequence numbers before starting.")
+            if review and plan["approved_at"]:
+                raise ValueError("Already approved. Open Jobs to resume this plan.")
             if plan["approved_at"]:
                 result = json.loads(plan["result"])
                 if result["rows"] != data.rows:
@@ -661,10 +691,19 @@ def attach(app):
                         raise ValueError("Spreadsheet ownership changed. Preview again.")
                     if snapshot.get("other_projects") and not data.confirm_source:
                         raise ValueError("This spreadsheet is also saved in another project. Confirm the intended project.")
+                    if snapshot["quick"]["operation"] == "queue_video":
+                        from availability import require_generation
+                        require_generation(db, snapshot["verified_account"])
                     snapshot["source_confirmed"] = data.confirm_source
                     snapshot["approved_at"] = datetime.now(UTC).isoformat()
                 if not multiple and len(groups) != 1:
                     raise ValueError("Select rows within the configured batch size.")
+                if review:
+                    manager.ensure_idle()
+                    manager.before_start()
+                    enqueue(db, project_id, plan_id, dict(snapshot, included=[r for group in groups for r in group]),
+                            job_ids=[], review=True)
+                    return {"ready": True}
                 batches = []
                 base = {**snapshot, "invalid": [], "skipped": []}
                 registered = queue_index(db, project_id, snapshot)

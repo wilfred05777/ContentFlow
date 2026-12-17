@@ -2,6 +2,8 @@ import asyncio
 import json
 import logging
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -120,6 +122,25 @@ def is_mp4(path: Path) -> bool:
                 found.add(kind)
             stream.seek(start + length)
     return {b"ftyp", b"moov", b"mdat"} <= found
+
+
+def has_video_stream(path: Path) -> bool:
+    """Container validation is mandatory. Inspect the video track when FFprobe is installed."""
+    if existing_result(path) != "video_already_present":
+        return False
+    probe = shutil.which("ffprobe")
+    if not probe:
+        return True
+    try:
+        result = subprocess.run(
+            [probe, "-v", "error", "-protocol_whitelist", "file", "-f", "mov", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_type,width,height", "-of", "json", str(path.resolve())],
+            capture_output=True, timeout=20, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        tracks = json.loads(result.stdout)["streams"]
+        return any(t.get("codec_type") == "video" and t.get("width", 0) > 0 and t.get("height", 0) > 0
+                   for t in tracks)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
 
 
 def existing_result(target: Path) -> str:

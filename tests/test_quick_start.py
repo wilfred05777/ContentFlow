@@ -151,7 +151,7 @@ def test_live_quick_start_approval_and_reference_preservation(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("mode,count,concurrency", [
-    ("queue_video", 1, 1), ("queue_video", 3, 2), ("queue_video", 5, 3),
+    ("queue_video", 1, 1), ("queue_video", 3, 2), ("queue_video", 5, 3), ("queue_video", 3, 3), ("queue_video", 5, 5),
     ("queue_video", 10, 3), ("queue_video", 10, 10), ("queue_download", 10, 3),
 ])
 def test_quick_start_batch_modes(tmp_path, monkeypatch, mode, count, concurrency):

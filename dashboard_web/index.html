@@ -54,17 +54,17 @@
     <p data-google="sheet-status" role="status"></p><div data-google="preview-data"></div>
    </div>
  </template>
- <aside><div class="brand"><h1>ContentFlow</h1><button type="button" id="menu-toggle" aria-controls="dashboard-nav" aria-expanded="false"><span aria-hidden="true">☰</span> Menu</button></div>
+ <aside><div class="brand"><h1>ContentFlow <small>0.4.0</small></h1><button type="button" id="menu-toggle" aria-controls="dashboard-nav" aria-expanded="false"><span aria-hidden="true">☰</span> Menu</button></div>
  <p id="mode"></p><nav id="dashboard-nav" aria-label="Dashboard">
   <button data-view="quick" aria-current="true">Quick Start</button><button data-view="projects">Projects</button>
-  <button data-view="production">Production</button><button data-view="jobs">Jobs</button><button data-view="downloads">Downloads</button>
+  <button data-view="production">Production</button><button data-view="jobs">Production Queue</button><button id="accounts-nav">Google Accounts</button><button data-view="downloads">Downloads</button>
   <details><summary>Advanced Tools</summary><div class="advanced-nav"><button data-view="sources">Data Sources</button><button data-view="explorer">Data Explorer</button>
   <button data-view="builder">Workflow Builder</button><button data-view="assistant">AI Assistant</button>
   <button data-view="overview">Overview</button></div></details>
   <details><summary>System</summary><div class="advanced-nav"><button data-view="settings">Settings</button><button data-view="logs">Logs</button></div></details>
  </nav></aside>
  <main>
-  <header><label id="project-label">Project <select id="project"></select></label><span id="batch"></span></header>
+  <header><label id="project-label">Project <select id="project"></select></label><span id="batch"></span><span id="current-account"></span><button id="switch-account" hidden>Switch Google Account</button></header>
   <p id="notice" role="status"></p><p id="breadcrumb" aria-label="Breadcrumb"></p>
   <section id="quick"><h2>Video Automation</h2>
    <fieldset><legend>1. Select project</legend><div class="toolbar" id="quick-project-slot">
@@ -93,13 +93,15 @@
    </fieldset>
    <fieldset><legend>3. Select Notebook account</legend>
      <div class="google-panel">
+      <p id="availability" role="status"></p>
+      <button type="button" hidden id="review-limit">Confirm provider availability</button>
       <div id="workspace-panel">
        <h3>Current Chrome workspace</h3>
        <p id="workspace-status" role="status">Checking Chrome Companion...</p>
        <p id="workspace-email"></p>
        <div class="toolbar">
         <button type="button" id="workspace-verify" class="primary" disabled>Verify current workspace</button>
-        <button type="button" id="workspace-open" disabled>Open Gemini Notebook</button>
+        <button type="button" id="workspace-open" disabled>Sign in with Google</button>
         <button type="button" id="workspace-reconnect">Reconnect browser</button>
        </div>
        <p id="workspace-install">In chrome://extensions enable Developer mode, choose Load unpacked and select the ContentFlow chrome_extension folder. Reload this page and click ContentFlow Chrome Companion in the Chrome Extensions menu to pair.</p>
@@ -127,7 +129,7 @@
        <label>Notebook browser profile<select id="notebook-profile" disabled></select></label>
        <button id="notebook-verify" type="button" disabled>Verify connection</button>
        <button id="notebook-test" type="button" disabled>Test Notebook connection</button>
-       <button id="notebook-open" type="button" disabled>Open Gemini Notebook</button>
+       <button id="notebook-open" type="button" disabled>Sign in with Google</button>
        <button id="notebook-disconnect" type="button" disabled>Disconnect profile</button><button id="notebook-close" type="button" hidden>Close Notebook browser</button>
       </div>
       <p id="notebook-help">Choose a dedicated profile for the same Google account or a separately authorized video account. Use the Notebook browser to sign in or out manually.</p>
@@ -161,6 +163,7 @@
      <p id="quick-format"></p><div class="grid">
       <label>Operation<select id="quick-operation"><option value="queue_video">Generate and download new videos</option>
        <option value="queue_download">Download existing completed videos only</option></select></label>
+      <label class="check-label"><input id="generate-later" type="checkbox"> Use Generate later only when offered by Google. Stop if unavailable.</label>
       <label>Batch size<select id="quick-size"><option>1</option><option>3</option><option>5</option><option>10</option></select></label>
       <label>Concurrent jobs<input id="quick-concurrency" type="number" min="1" max="10" value="1" required></label>
       <label>Output directory<input id="quick-output" readonly aria-describedby="output-help"><small id="output-help">Change the destination in Projects.</small></label>
@@ -178,6 +181,7 @@
      <div id="quick-results" hidden>
       <div class="toolbar record-filters">
        <label>Search records<input type="search" id="record-search" maxlength="200" placeholder="Topic, sequence or source"></label>
+       <label>Sort by<select id="record-sort"><option value="row">Worksheet row</option><option value="sequence">Sequence</option><option value="label">Topic</option></select></label>
        <label>Status<select id="record-status"><option value="">All statuses</option><option value="eligible">Eligible</option><option value="unprocessed">Unprocessed</option><option value="ready">Ready</option><option value="running">Running</option><option value="video_ready">Ready to download</option><option value="downloaded">Downloaded</option><option value="manual">Requires manual intervention</option><option value="invalid">Invalid</option><option value="registered">Registered</option><option value="pending">Pending</option><option value="generating">Generating</option><option value="failed">Failed</option><option value="blocked">Blocked</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select></label>
        <label>Rows per page<select id="record-size"><option>10</option><option selected>25</option><option>50</option><option>100</option></select></label>
        <button type="button" id="record-refresh">Refresh records</button><button type="button" id="record-source-refresh" hidden>Refresh from Google Sheets</button>
@@ -323,11 +327,15 @@
     <label>From sequence <input type="number" id="first" min="0"></label><label>To sequence <input type="number" id="last" min="0"></label>
    </div>
    <div class="toolbar">
+    <button id="select-recovery">Recover Interrupted Jobs</button>
+    <button id="select-generated">Download Generated Videos</button>
+    <button id="select-failed">Retry Failed</button>
+    <button id="select-unfinished">Resume Unfinished Records</button>
     <button id="select-pending">Select visible pending</button><button id="select-range">Select visible eligible</button>
     <button id="clear-selection">Clear selection</button>
    </div>
-   <div class="toolbar"><button id="start">Start selected batch</button><button data-batch="pause">Pause</button>
-    <button data-batch="resume">Resume</button><button class="danger" data-batch="cancel">Cancel safely</button>
+   <div class="toolbar"><button id="start">Start selected batch</button><button data-batch="pause">Pause Batch</button>
+    <button data-batch="resume">Resume Batch</button><button class="danger" data-batch="cancel">Stop Batch</button>
     <span id="selection"></span></div>
    <p>Pause holds new work and pauses monitoring at checkpoints. Submitted videos can continue on Google. Restart an eligible job to resume from its saved checkpoint.</p>
    <div class="table-wrap desktop-records"><table><thead><tr><th>Select</th><th>Sequence</th><th>Topic</th><th>Source URL</th><th>Details</th><th>Notebook</th><th>Job status</th><th>Source status</th><th>Generation</th><th>Download</th><th>Output filename</th><th>Error</th></tr></thead><tbody id="job-rows"></tbody></table></div><div id="job-cards" class="mobile-records"></div>

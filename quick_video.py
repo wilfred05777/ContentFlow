@@ -70,6 +70,8 @@ class QuickConfig(BaseModel):
     sheet: int = Field(ge=0)
     operation: Literal["queue_video", "queue_download"]
     columns: dict[str, str] = Field(max_length=6)
+    generate_later: bool = False
+    metadata: dict[Literal["video_url","location","status","metadata"], str] = Field(default_factory=dict)
     row_target: str = Field(default="*", pattern=r"^(\*|[0-9,:\-–— ]+)$", max_length=2000)
     sequences: str = Field(default="", pattern=r"^[0-9, ]*$", max_length=2000)
     sequence_start: int | None = Field(default=None, ge=0, le=99999999)
@@ -84,6 +86,9 @@ class QuickConfig(BaseModel):
         required = {"sequence", "source_url", "prompt"} if self.operation == "queue_video" else {"sequence", "notebook_url"}
         optional = {"label", "notebook_url"} if self.operation == "queue_video" else {"label", "title"}
         columns = {key: value.strip().upper() for key, value in self.columns.items() if value.strip()}
+        available = {item["letter"] for item in sheet["columns"]}
+        if not set(self.metadata.values()) <= available:
+            raise ValueError("Choose metadata columns within the worksheet.")
         if not set(columns) <= required | optional:
             raise ValueError("Select columns for the requested video operation.")
         if self.sequence_start is not None and ("sequence" in columns or self.sequences.strip()):
@@ -170,7 +175,7 @@ def status_tags(job, kind=""):
     return tags
 
 
-def record_page(snapshot, search, status, page, size, eligible_only=False):
+def record_page(snapshot, search, status, page, size, eligible_only=False, sort="row"):
     record_groups = {"eligible": snapshot["included"], "invalid": snapshot["invalid"], "registered": snapshot["skipped"]}
     totals = {kind: len(entries) for kind, entries in record_groups.items()}
     for kind in ("blocked", "completed"):
@@ -188,6 +193,10 @@ def record_page(snapshot, search, status, page, size, eligible_only=False):
                 continue
             matches.append({**record, "kind": kind})
     matches.sort(key=lambda entry: entry["row"])
+    if sort == "sequence":
+        matches.sort(key=lambda r: (len(str(r["inputs"].get("sequence", "")).lstrip("0")), str(r["inputs"].get("sequence", "")).lstrip("0")))
+    elif sort == "label":
+        matches.sort(key=lambda r: str(r["inputs"].get("label", "")).casefold())
     pages = max(1, (len(matches) + size - 1) // size)
     page = min(page, pages)
     return dict(records=matches[(page - 1) * size:page * size], page=page, pages=pages, total=len(matches),

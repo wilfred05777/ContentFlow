@@ -135,7 +135,7 @@ def paired(key):
 def test_workspace_execution_through_http(tmp_path, monkeypatch, block):
     import time
     import companion_execution
-    from demo_workflow import box
+    from demo_workflow import DEMO_MP4
     from test_quick_start import request
     monkeypatch.setattr(config, "ROOT", tmp_path)
     monkeypatch.setattr(companion_execution, "download_root", lambda: tmp_path / "Downloads")
@@ -202,7 +202,7 @@ def test_workspace_execution_through_http(tmp_path, monkeypatch, block):
                 name = task["args"]["name"]
                 file = tmp_path / "Downloads" / "ContentFlow" / name
                 file.parent.mkdir(parents=True)
-                file.write_bytes(box(b"ftyp",b"isom")+box(b"moov",b"mock")+box(b"mdat",b"mock"))
+                file.write_bytes(DEMO_MP4)
                 reply["value"] = name
         job = store.jobs(1)[0]
         assert job["batch_id"] == batch["batch_id"]
@@ -241,9 +241,14 @@ def test_chrome_workspace_approval_and_notebook_controls(tmp_path, monkeypatch):
             page.locator("#workspace-panel[data-session]").wait_for()
             key = panel.get_attribute("data-session")
             obs = paired(key)
+            page.locator("#quick-preview").click()
+            page.locator("#record-cards input[data-row='2']").check()
+            expect(page.locator("#quick-approval")).to_be_disabled()
             token = call(base,"companion/report",obs)["token"]
             panel.evaluate("el => el.dataset.bridge='connected'")
             expect(page.locator("#workspace-status")).to_contain_text("verified")
+            expect(page.locator("#quick-approval")).to_be_enabled()
+            expect(page.locator("#record-cards input[data-row='2']")).to_be_checked()
             page.locator("#quick-preview").click()
             page.locator("#record-cards input[data-row='2']").check()
             expect(page.locator("#quick-start")).to_be_disabled()
@@ -283,6 +288,8 @@ def test_chrome_workspace_approval_and_notebook_controls(tmp_path, monkeypatch):
             assert step("rename",prefix="01-FBE") == {"value":"ok"}
             prompt = "  Keep spacing.\nSecond line!  "
             assert step("prepareShort",prompt=prompt) == {"value":"ok"}
+            assert step("generateLater",prompt=prompt) == {"error":"control"}
+            assert not tab.evaluate("Boolean(window.generated)")
             assert step("generate",prompt=prompt) == {"value":"ok"} and tab.evaluate("window.generated")
             tab.evaluate("""document.body.insertAdjacentHTML('beforeend',`
                 <artifact-library-item style="display:block"><span>Video Overview</span>

@@ -1,5 +1,15 @@
 ﻿# Local production storage
 
+## 0.4.0 architecture
+
+Data management stays in datasets, quick_video, production and workspace_api. Worksheet mappings persist separately from approval. The last approved source remains the default, with a preview fallback. Imported video URLs, locations, status and metadata are informational. They cannot establish notebook ownership or completion.
+
+Notebook connections and Companion verify identity independently of Sheets OAuth. The dashboard checks selected rows using the same approval validation as execution. Readiness never claims jobs. BatchManager repeats checks under BEGIN IMMEDIATE and JobStore persists checkpoints and events. Batch ownership and the original execution snapshot govern retries. A queue approval covers one plan per Start click. Account changes require fresh approval.
+
+Availability observations use events with status availability and an account, profile, matched service wording, detection time and optional explicit UTC reset. Only an operator review clears a recorded generation hold. Submission and artifact counts are observations, never a quota estimate. Provider messages without a timezone-qualified absolute reset remain unknown.
+
+Download validation uses the existing MP4 container checks and optional FFprobe video inspection for live batch publication. SHA-256 is recorded as a job event. A missing file re-enters recovery at video_ready only inside an approved batch transaction. An existing file at a saved transfer path is validated before reuse. Conflicts require review. All additions use the existing schema. No v0.4 DDL, data rewrite or production migration is needed.
+
 The Windows dashboard uses data/contentflow.db in live mode and data/contentflow-demo.db in demo mode. Profile selection and Sheets authorization are independent of these databases. Protect the data directory and exports as client records. SQLite data and backups are local plaintext. OAuth credentials are separately encrypted with Windows DPAPI.
 
 ## Saved sources

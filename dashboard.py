@@ -193,10 +193,14 @@ def create_app(db_path: Path, *, live=False, session=None):
     @app.get("/api/state")
     def state(project_id: int = 1):
         store = app.state.store
+        batch = next(iter(store.rows("SELECT * FROM batches ORDER BY id DESC LIMIT 1")), None)
         jobs = store.jobs(project_id)
         events = store.rows(
-            """SELECT events.* FROM events LEFT JOIN jobs ON jobs.id=events.job_id
-               WHERE (jobs.project_id=? OR events.job_id IS NULL) AND events.status NOT IN ('notebook_profile','execution_approval')
+            """SELECT events.*, jobs.project_id, jobs.record_id,
+               (SELECT prior.status FROM events prior WHERE prior.job_id=events.job_id AND prior.id<events.id
+                AND prior.status NOT IN ('generation_confirmed','sha256') ORDER BY prior.id DESC LIMIT 1) previous_status,
+               jobs.attempts FROM events LEFT JOIN jobs ON jobs.id=events.job_id
+               WHERE (jobs.project_id=? OR events.job_id IS NULL) AND events.status NOT IN ('notebook_profile','execution_approval','availability','sha256')
                ORDER BY events.id DESC LIMIT 120""", (project_id,),
         )
         settings = store.settings()
@@ -230,6 +234,9 @@ def create_app(db_path: Path, *, live=False, session=None):
             if path is not None:
                 downloads.append({**job, "filename": path.name})
             elif job["status"] == "completed" and job["download_status"] == "validated":
+                job["missing_output"] = bool(job["output_path"] and job["notebook_url"] and job["video_title"]
+                    and not Path(job["output_path"]).exists() and not Path(job["output_path"]).is_symlink()
+                    and (not live or job.get("provenance") or job["batch_id"]))
                 unavailable.append({**job, "filename": Path(job["output_path"] or "").name})
         project_batch = store.rows("""SELECT b.* FROM batches b WHERE EXISTS
             (SELECT 1 FROM jobs j WHERE j.batch_id=b.id AND j.project_id=?) ORDER BY b.id DESC LIMIT 1""",
@@ -237,7 +244,7 @@ def create_app(db_path: Path, *, live=False, session=None):
         return dict(metrics=metrics, unavailable_downloads=unavailable, live=live, projects=store.projects(), settings=settings, jobs=jobs, downloads=downloads,
                     events=events,
                     project_batch=next(iter(project_batch), None),
-                    batch=next(iter(store.rows("SELECT * FROM batches ORDER BY id DESC LIMIT 1")), None))
+                    batch=batch)
 
     @app.post("/api/projects/{project_id}/select")
     async def select_project(project_id: int):
@@ -328,6 +335,33 @@ def create_app(db_path: Path, *, live=False, session=None):
         if live and (not data.selection_revision or data.selection_revision != selection.get("selection_revision")):
             raise ValueError("Notebook verification changed. Review the account and approve the batch again.")
         return {"id": app.state.manager.start(data.project_id, data.ids, expected_profile=data.notebook_profile)}
+
+    def verified_connection():
+        from execution_binding import binding
+        if not live:
+            raise ValueError("Use live mode to verify a Notebook account.")
+        if workspace.get():
+            return app.state.require_workspace(workspace.get())[0]
+        return binding(app.state.store.settings(), required=True)
+
+    @app.get("/api/availability")
+    def availability():
+        from availability import current
+        account = verified_connection()
+        with app.state.store.transaction() as db:
+            return current(db, account["verified_account"])
+
+    @app.post("/api/availability/review")
+    async def review_availability(selection_revision: str, observed: str):
+        from availability import current, observe
+        app.state.manager.ensure_idle()
+        account = verified_connection()
+        with app.state.store.transaction() as db:
+            info = current(db, account["verified_account"])
+        if not info or info["observed"] != observed or account["selection_revision"] != selection_revision:
+            raise ValueError("Account or restriction changed. Review the service status again.")
+        observe(app.state.store, account, dict(kind="reviewed", message="Operator confirmed availability", reset=None))
+        return {"reviewed": True}
 
     @app.get("/api/notebook/status")
     async def notebook_status():

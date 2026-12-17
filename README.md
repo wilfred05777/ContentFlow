@@ -1,5 +1,24 @@
 # ContentFlow
 
+## 0.4.0 - Local production queue
+
+Start the isolated demo in Windows PowerShell.
+
+~~~powershell
+Set-Location 'C:\AI-Development\ContentFlow'
+.\.venv\Scripts\python.exe .\dashboard.py --open
+~~~
+
+For authorized live use, stop the demo with Ctrl+C, then run the following command.
+
+~~~powershell
+.\.venv\Scripts\python.exe .\dashboard.py --live
+~~~
+
+Reload the unpacked Companion in chrome://extensions and confirm version 0.4.0. Use http://127.0.0.1:8765/ in the intended Chrome profile. Quick Start saves local uploads and preview mappings without Sheets access. Check both emails and the destination before approval. Production shows validated totals. Production Queue lets you select one plan at a time for recovery and review. No batch starts on application restart.
+
+Read [0.4.0 acceptance and rollback](docs/V0.4-ACCEPTANCE.md) before live testing. Older release notes below describe historical builds. The current release has no new database migration.
+
 ContentFlow is a local-first Windows application for inspecting spreadsheets, building workflows, and queuing NotebookLM Short Video Overviews. Its first client project is Funnel Builders Expert (FBE).
 
 The workflow takes a blog URL, sequence number, and exact prompt as a single record. Each record gets its own notebook and independently monitored video job. Completed videos are validated and saved under the sequence and generated title, for example `01-FBE-How Sales Funnels Book Local Service Clients.mp4`.

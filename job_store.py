@@ -333,6 +333,7 @@ class JobStore:
         if checkpoint is not None:
             fields["checkpoint"] = checkpoint
         with self.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
             if status == "completed":
                 from download_manager import existing_result
                 job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -361,6 +362,10 @@ class JobStore:
             db.execute("BEGIN IMMEDIATE")
             for row in db.execute("SELECT id FROM batches WHERE status IN ('running','paused')").fetchall():
                 batch = row["id"]
+                db.execute("""INSERT INTO events(job_id,batch_id,status,detail)
+                              SELECT id,batch_id,'blocked','Interrupted; resume from saved checkpoint.'
+                              FROM jobs WHERE batch_id=? AND status NOT IN
+                              ('pending','completed','failed','blocked','cancelled')""", (batch,))
                 db.execute("""UPDATE jobs SET status='blocked',error='Interrupted; resume from saved checkpoint.',
                               updated_at=CURRENT_TIMESTAMP WHERE batch_id=?
                               AND status NOT IN ('pending','completed','failed','blocked','cancelled')""", (batch,))

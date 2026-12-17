@@ -21,11 +21,12 @@ async function loadProduction(reset = false, page = 1) {
     const data = await api(endpoint + "&page=" + page);
     if (version !== productionRequest || path !== workspacePath()) return;
     setOptions($("prod-sheet"), [["", "All worksheets"], ...data.worksheets.map(v => [v, v])], params.get("worksheet"));
-    setOptions($("prod-profile"), [["", "All profiles"], ...(notebookConnection?.profiles || []).map(p => [p.id, p.name])], params.get("account"));
+    setOptions($("prod-profile"), [["", "All profiles"], ...data.accounts.map(p => [p.profile,p.account])], params.get("account"));
     setOptions($("prod-status"), [["", "All statuses"], ...data.statuses.map(v => [v, productionLabel(v)])], params.get("status"));
     const labels = {total: "Records", ready: "Eligible", running: "Active jobs", generating: "Generating"};
     $("prod-counts").replaceChildren(...Object.entries(data.counts).map(([k, n]) =>
       node("p", (labels[k] || jobLabel(k)) + " · " + n)));
+    $("prod-counts").append(...Object.entries(data.progress).map(([k,n]) => node("p", ({ready_to_download:"Ready to download",queued:"Queued",remaining:"Remaining",completion:"Completion"})[k] + " " + n)));
     $("prod-note").textContent = data.counts.total ? data.counts.completed + " of " + data.counts.total +
       " completed. Preview unmapped worksheets in Quick Start to configure their columns." : "No matching production records.";
     $("prod-rows").replaceChildren(...data.rows.map(j => row(j.sequence, j.blog_keyword, j.worksheet,

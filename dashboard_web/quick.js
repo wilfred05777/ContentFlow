@@ -14,35 +14,64 @@ function updateQuickOutputHint() {
   if (project) $("quick-output").value = project.output_dir || state.settings.output_dir + "/" + project.prefix;
 }
 
+let readinessKey = "", readinessError = "";
+function reviewSelection(account) {
+  const rows = [...quickPicked].sort((a,b) => a-b);
+  const body = {rows, notebook_profile:quickPlan.notebook_profile, confirm_source:$("source-confirm").checked};
+  const key = JSON.stringify([quickPlan.id, account.selection_revision, body]);
+  if (key !== readinessKey) {
+    readinessKey = key;
+    readinessError = "Checking selected records and account...";
+    api(workspacePath()+"quick/"+quickPlan.id+"/readiness","POST",body)
+      .then(result => result.ready ? "" : "Preview the records again.", error => error.message)
+      .then(message => {
+        if (key !== readinessKey) return;
+        readinessError = message;
+        updateQuickStart();
+      });
+  }
+  return readinessError;
+}
+
+function refreshVerifiedPlan() {
+  $("quick-approval").checked = false;
+  const account = executionConnection();
+  if (quickPlan && !quickBusy && !sourceRefreshing && account?.verified && !account.busy &&
+      (quickPlan.selection_revision !== account.selection_revision ||
+       quickPlan.notebook_profile !== account.selected || quickPlan.verified_account !== account.verified_account))
+    previewRecords(recordPage?.page || 1);
+}
+
 function updateQuickStart() {
   const live = Boolean(state?.live);
+  if (typeof showAccountStatus === "function") showAccountStatus();
   const generating = $("quick-operation").value === "queue_video";
   $("quick-format").textContent = generating ? "Short Video Overview" : "Existing completed Video Overview";
   const account = executionConnection();
   const shared = Boolean(quickPlan?.other_projects.length && !$("source-confirm").checked);
   const stale = !quickPlan?.verified || quickPlan.selection_revision !== account?.selection_revision ||
     quickPlan.notebook_profile !== account?.selected || quickPlan.verified_account !== account?.verified_account;
-  const blocked = live && (!account?.verified || account.busy || stale || shared);
+  let reason = quickBusy ? "Starting batch..." : active() ? "Wait for the active batch to finish." :
+    sourceRefreshing ? "Wait for the source refresh." :
+    !quickPlan || quickPlan.project_id !== projectId || !$("record-list").hasAttribute("data-ready") ?
+      "Preview the records for this project." :
+    quickPlan.missing_sequences.length ? "Resolve missing sequence numbers." :
+    !quickPicked.size ? "Select at least one eligible record." :
+    live && account?.busy ? "Wait for Notebook verification." :
+    live && !account?.verified ? (workspaceMode() ? $("workspace-status").textContent : $("notebook-status").textContent) || "Verify your Notebook account." :
+    live && stale ? "Preview again for the verified account." :
+    live && shared ? "Confirm the shared spreadsheet belongs to this project." : "";
+  if (!reason && live) reason = reviewSelection(account);
+  else readinessKey = "";
+  if (reason && !quickBusy) $("quick-approval").checked = false;
   $("quick-approval-label").hidden = !live || !quickPicked.size;
-  $("quick-approval").disabled = blocked;
-  $("quick-policy").textContent = !live ? "Demo mode. Downloads are synthetic MP4 test fixtures."
-    : (workspaceMode() ? "Current Chrome workspace" : notebookProfileName()) + ". " + (generating
-      ? "Checked jobs may create or resume notebooks, import sources, submit Short videos, and download them."
-      : "Checked jobs open existing notebooks and download completed videos.");
-  $("quick-start").disabled = quickBusy || sourceRefreshing || !quickPlan || !$("record-list").hasAttribute("data-ready")
-    || !quickPicked.size || active() || Boolean(quickPlan.missing_sequences.length)
-    || quickPlan?.project_id !== projectId || blocked || (live && !$("quick-approval").checked);
-  if (workspaceMode()) {
-    const reason = !account?.verified ? $("workspace-status").textContent :
-      active() ? "Wait for the active batch to finish." :
-      !quickPlan || stale || quickPlan.project_id !== projectId ? "Preview the records again for this verified workspace." :
-      quickPlan.missing_sequences.length ? "Resolve missing sequence numbers." :
-      !quickPicked.size ? "Select eligible records." :
-      shared ? "Confirm the shared spreadsheet belongs to this project." :
-      !$("quick-approval").checked ? "Awaiting approval. Review this plan and check the authorization box." :
-      $("quick-start").disabled ? "Wait for the record preview to finish." : "Ready to start batch.";
-    $("quick-policy").textContent += " " + reason;
-  }
+  $("quick-approval").disabled = Boolean(reason);
+  if (!reason && live && !$("quick-approval").checked) reason = "Awaiting approval. Review this plan and check the authorization box.";
+  $("quick-start").disabled = Boolean(reason);
+  $("quick-policy").textContent = (!live ? "Demo mode. Downloads are synthetic MP4 test fixtures. " :
+    (quickPlan?.quick.generate_later ? "Generate later only. " : "") + (workspaceMode() ? "Current Chrome workspace" : notebookProfileName()) + (generating ?
+      ". Create or resume notebooks, import sources, submit Shorts and download. " :
+      ". Download existing completed videos only. ")) + (reason || "Ready to start batch.");
   if (typeof drawExecutionGroups === "function") drawExecutionGroups();
 }
 
@@ -134,6 +163,9 @@ function drawQuickWorksheet(preset = null) {
   $("snapshot-info").textContent = !saved ? "Select a saved source or import records. Google Sheets is optional."
     : "Saved local snapshot" + (saved.refreshed_at ? " · Last refreshed " + saved.refreshed_at :
       saved.imported_at ? " · Imported " + saved.imported_at : " · Import time unavailable");
+  if (!preset && sheet?.mapping?.operation === $("quick-operation").value) preset = sheet.mapping;
+  $("generate-later").checked = false;
+  $("generate-later").disabled = $("quick-operation").value !== "queue_video";
   $("quick-header").value = preset?.header ?? sheet?.header ?? 0;
   $("quick-first").value = preset?.start ?? sheet?.start ?? 1;
   $("quick-sequence-start").value = preset?.sequence_start ?? "";
@@ -148,12 +180,15 @@ function drawQuickWorksheet(preset = null) {
   $("quick-manual").querySelectorAll("[data-existing]").forEach(item => item.hidden = generating);
   const roles = generating ? ["source_url", "prompt", "sequence", "label", "notebook_url"]
     : ["notebook_url", "sequence", "label", "title"];
+  const extras = {video_url:"Existing video URL",location:"Video location",status:"Imported status",metadata:"Additional metadata"};
+  roles.push(...Object.keys(extras));
   $("quick-mappings").replaceChildren(...roles.map(role => {
-    const label = node("label", role === "notebook_url" && generating ? "Existing notebook URL (optional)" : quickRoles[role]);
+    const label = node("label", role === "notebook_url" && generating ? "Existing notebook URL (optional)" : quickRoles[role] || extras[role]);
     const select = node("select");
     select.name = role;
+    if (extras[role]) select.dataset.metadata = "true";
     setOptions(select, [["", "Unassigned"], ...(sheet?.columns || []).map(col => [col.letter, col.header ? col.letter + " · " + col.header : col.letter])],
-      preset ? preset.columns[role] : incompatibleFbe ? "" : sheet?.suggested[role]);
+      preset ? preset.columns[role] || preset.metadata?.[role] : incompatibleFbe ? "" : sheet?.suggested[role]);
     label.append(select);
     return label;
   }));
@@ -180,7 +215,9 @@ function readQuick() {
   const target = $("quick-target").value, value = $("quick-target-value").value.trim();
   return {
     source_id: Number($("quick-source").value), sheet: Number($("quick-sheet").value), operation: $("quick-operation").value,
-    columns: Object.fromEntries([...$("quick-mappings").querySelectorAll("select")].filter(input => input.value).map(input => [input.name, input.value])),
+    columns: Object.fromEntries([...$("quick-mappings").querySelectorAll("select:not([data-metadata])")].filter(input => input.value).map(input => [input.name, input.value])),
+    generate_later: $("generate-later").checked,
+    metadata: Object.fromEntries([...$("quick-mappings").querySelectorAll("[data-metadata]")].filter(input => input.value).map(input => [input.name,input.value])),
     row_target: target === "rows" ? value.replace(/[–—]/g, "-") : "*", sequences: target === "sequences" ? value : "",
     sequence_start: $("quick-sequence-start").value === "" ? null : Number($("quick-sequence-start").value),
     header: Number($("quick-header").value), start: Number($("quick-first").value),

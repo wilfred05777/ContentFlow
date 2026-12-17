@@ -26,7 +26,7 @@ function drawNotebookConnection() {
   $("notebook-disconnect").textContent = disconnected ? "Reconnect profile" : "Disconnect profile";
   $("notebook-disconnect").onclick = perform(async () => {
     await api(disconnected ? "notebook/profiles/" + selected + "/select" : "notebook/disconnect", "POST");
-    invalidateQuick();
+    invalidateQuick(false);
     await refreshNotebook();
   });
   $("notebook-close").hidden = !busy;
@@ -41,7 +41,7 @@ async function refreshNotebook() {
   const previous = notebookConnection;
   notebookConnection = result;
   if (!workspaceMode() && previous && (result.selected !== previous.selected || result.selection_revision !== previous.selection_revision || result.verified !== previous.verified)) {
-    invalidateQuick();
+    refreshVerifiedPlan();
     selected.clear();
     if (state) renderJobs();
     $("notice").textContent = "Notebook connection changed. Preview records again before approving a batch.";
@@ -98,7 +98,6 @@ $("account-connect").onsubmit = async event => {
       throw new Error("That profile already exists. Choose it from Saved Notebook accounts to reconnect.");
     }
     await connectNotebookAccount(choice === "new" ? {name} : {key: choice});
-    invalidateQuick();
     picker.close();
     await refreshNotebook();
   } catch (error) {
@@ -109,7 +108,7 @@ $("account-connect").onsubmit = async event => {
 };
 
 $("notebook-profile").onchange = perform(async () => {
-  invalidateQuick();
+  invalidateQuick(false);
   try {
     await api("notebook/profiles/" + $("notebook-profile").value + "/select", "POST");
   } finally {

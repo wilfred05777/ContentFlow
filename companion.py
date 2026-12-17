@@ -21,6 +21,7 @@ class Reply(BaseModel):
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
     value: str = Field(default="", max_length=2048)
     error: str = Field(default="", max_length=32)
+    limit: str = Field(default="", max_length=180)
 
 
 class Observation(BaseModel):
@@ -85,15 +86,20 @@ def install_companion(app, live):
         if data.reply:
             task = channel.pending.get(data.reply.id)
             if task and not task.done():
+                if data.reply.limit:
+                    from availability import restriction
+                    info = restriction(data.reply.limit)
+                    if info and channel.restrict:
+                        channel.restrict(data.reply.limit)
                 task.set_result(data.reply)
-                if data.reply.error in {"capacity", "quota", "restricted", "mismatch", "closed"}:
+                if data.reply.error in {"capacity", "restricted", "mismatch", "closed"}:
                     channel.block = data.reply.error
                     channel.invalidate("The Notebook session requires attention. Reconnect and verify.")
         ready = state == "verified" and available and not channel.block
         manager = app.state.manager
         active = manager.task and not manager.task.done() and manager.owner == data.session
         return {"token": entry["token"], "active": bool(active), "batch": manager.batch_id if active else None,
-                "command": channel.take() if ready and active and manager.gate.is_set() and not manager.account_block else None}
+                "command": channel.take() if ready and active and manager.gate.is_set() and (not manager.account_block or "quota" in manager.account_block.lower()) else None}
 
     @app.post("/api/companion/status")
     async def status(request: Request):

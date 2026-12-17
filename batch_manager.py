@@ -1,11 +1,13 @@
 import asyncio
 import json
+import hashlib
 import logging
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from download_manager import existing_result
+from availability import observe, require_generation, restriction
+from download_manager import existing_result, has_video_stream
 from execution_binding import binding, check_project, check_binding, record_check
 from job_store import DEFAULT_NOTEBOOK_PROFILE, integrity_detail
 from output_paths import checked_output_file, project_output, workflow_video_path
@@ -19,6 +21,10 @@ class JobBlocked(Exception):
 
 class AccountBlocked(JobBlocked):
     pass
+
+
+def generation_limit(detail):
+    return "quota" in (detail or "").lower()
 
 
 class BatchManager:
@@ -112,6 +118,7 @@ class BatchManager:
                         raise ValueError("An approved source row changed. Review the saved job inputs before starting it.")
             settings.update({key: snapshot["config"][key] for key in ("batch_size", "concurrency")})
             settings["output_dir"] = snapshot["default_output_setting"]
+            settings["generate_later"] = bool((snapshot.get("quick") or {}).get("generate_later"))
             settings["filename_template"] = snapshot["config"].get("filename_template", "")
             project.update(prefix=snapshot["project_prefix"], output_dir=snapshot["output_setting"])
         if self.live:
@@ -137,6 +144,24 @@ class BatchManager:
                     path = Path(job["output_path"])
                     if path.parent != directory or not path.name.startswith(f'{job["sequence"]}-{project["prefix"]}-'):
                         raise ValueError("Saved job output differs from the project. Review the original job.")
+        if self.live:
+            for job_id in ids:
+                pending = db.execute("""SELECT j.checkpoint, w.action FROM jobs j
+                    LEFT JOIN workflow_jobs w ON w.job_id=j.id WHERE j.project_id=? AND j.id=?""",
+                    (project_id, job_id)).fetchone()
+                if pending and pending["action"] != "queue_download" and pending["checkpoint"] in {
+                        "pending", "notebook_created", "source_intent", "source_verified"}:
+                    require_generation(db, settings["verified_account"])
+        # A missing registered output permits only a return to its saved artifact.
+        for job_id in ids:
+            row = db.execute("SELECT * FROM jobs WHERE id=? AND project_id=?", (job_id, project_id)).fetchone()
+            if row and row["status"] == "completed" and row["output_path"] and row["video_title"] and row["notebook_url"]:
+                path = checked_output_file(Path(row["output_path"]), live=self.live)
+                if not path.exists() and not path.is_symlink() and row["download_status"] == "validated":
+                    if self.live and not snapshot and not row["batch_id"]:
+                        raise ValueError("Historical download has no approved account. Verify ownership manually.")
+                    db.execute("UPDATE jobs SET status='blocked',checkpoint='video_ready' WHERE id=?", (job_id,))
+                    self.store._event(db, "missing_download", job_id, row["batch_id"])
         batch = self.store.register_batch(db, project_id, ids, settings["batch_size"],
                                           notebook_profile=profile if self.live else None)
         if self.live:
@@ -200,6 +225,15 @@ class BatchManager:
                 self.last_action = asyncio.get_running_loop().time()
 
     async def run(self, batch, project, ids, settings):
+        def restrict(message):
+            if not self.account_block:
+                self.account_block = "Generation quota reached. Check provider availability."
+            if not settings.get("_limit_recorded"):
+                info = restriction(message) or dict(kind="video", message="Generation quota reached", reset=None)
+                observe(self.store, settings, info, batch)
+                settings["_limit_recorded"] = True
+
+        settings["_restrict"] = restrict
         limit = asyncio.Semaphore(min(settings["concurrency"], settings["batch_size"]))
         try:
             session = self.session
@@ -211,11 +245,13 @@ class BatchManager:
                     async with limit:
                         await self.gate.wait()
                         try:
-                            if self.account_block:
+                            if self.account_block and not generation_limit(self.account_block):
                                 raise JobBlocked(self.account_block)
                             async with browser.job_page() as page:
                                 await self.process(job_id, project, page, settings)
                         except AccountBlocked as error:
+                            if generation_limit(str(error)):
+                                restrict(str(error))
                             self.account_block = str(error)
                             self.store.transition(job_id, "blocked", error=str(error))
                         except JobBlocked as error:
@@ -231,7 +267,7 @@ class BatchManager:
                 async with asyncio.TaskGroup() as group:
                     for job_id in ids:
                         group.create_task(run_one(job_id))
-            if self.account_block and self.live:
+            if self.account_block and self.live and not generation_limit(self.account_block):
                 self.invalidate_account(settings, self.account_block)
             self.store.batch_status(batch, "blocked" if self.account_block else "finished")
         except asyncio.CancelledError:
@@ -240,7 +276,9 @@ class BatchManager:
             raise
         except Exception as error:
             detail = str(error) if isinstance(error, JobBlocked) else f"Browser session failed ({type(error).__name__})."
-            if self.live:
+            if self.live and generation_limit(detail):
+                restrict(detail)
+            elif self.live:
                 self.invalidate_account(settings, detail)
             self._unfinished(batch, "blocked", detail)
             self.store.batch_status(batch, "blocked")
@@ -266,6 +304,11 @@ class BatchManager:
         workflow_jobs = self.store.rows("SELECT action,record FROM workflow_jobs WHERE job_id=?", (job_id,))
         if notebook:
             save("opening_notebook")
+        if stage in {"video_ready", "downloading", "downloaded"} and notebook and job["video_title"]:
+            if not job["output_path"] or not checked_output_file(Path(job["output_path"]), live=self.live).exists():
+                await (page.open if self.live else getattr(page, "open_existing", page.open))(notebook)
+            await self.save_video(job, project, page, settings, job["video_title"], save)
+            return
         if workflow_jobs and workflow_jobs[0]["action"] == "queue_download":
             expected = json.loads(workflow_jobs[0]["record"])["inputs"].get("title")
             await (page.open if self.live else getattr(page, "open_existing", page.open))(notebook)
@@ -319,10 +362,13 @@ class BatchManager:
             async def generate():
                 await page.check_account(generating=True)
                 if await page.has_video():
-                    raise JobBlocked("Existing video found before submission. Reconcile this notebook manually.")
+                    save("generating", "generation_intent", video_status="existing_artifact")
+                    return
                 await page.rename(f"{job['sequence']}-{project['prefix']}")
                 await page.prepare_short(job["prompt"])
                 await page.check_account(generating=True)
+                if self.account_block:
+                    raise JobBlocked(self.account_block)
                 save("generation_submitted", "generation_intent", video_status="submission_unconfirmed")
                 await page.submit_generation()
                 save("generation_submitted", "generation_submitted", video_status="submitted")
@@ -354,8 +400,8 @@ class BatchManager:
         if job["output_path"]:
             target = checked_output_file(Path(job["output_path"]), live=self.live)
             target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists() and job["checkpoint"] == "downloading":
-                raise JobBlocked("The previous transfer outcome is uncertain. Inspect the output before retrying.")
+            if target.is_symlink() or (target.exists() and existing_result(target) != "video_already_present"):
+                raise JobBlocked("Invalid or partial MP4. Move the conflicting file aside before retrying.")
         else:
             directory = project_output(project, settings, live=self.live, create=True)
             target = workflow_video_path(job["sequence"], title, project["prefix"], directory,
@@ -363,10 +409,26 @@ class BatchManager:
             if target.exists() or target.is_symlink():
                 raise JobBlocked("The output filename already exists. Choose another output directory or template.")
         save("downloading", "downloading", download_status="downloading", output_path=str(target))
-        await page.download(title, target)
+        if not target.exists():
+            await page.download(title, target)
+        elif not job["output_path"]:
+            raise JobBlocked("Another file appeared at the destination. Review it before retrying.")
         save("validating_video", download_status="validating")
         if existing_result(target) != "video_already_present":
             raise JobBlocked("The saved file could not be validated as an MP4.")
+        if self.live and not await asyncio.to_thread(has_video_stream, target):
+            raise JobBlocked("MP4 video track could not be verified. Inspect the file before retrying.")
+
+        def checksum():
+            with target.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = await asyncio.to_thread(checksum) if self.live else checksum()
+        previous = self.store.rows("SELECT detail FROM events WHERE job_id=? AND status='sha256' ORDER BY id DESC LIMIT 1",
+                                   (job["id"],))
+        if previous and digest != previous[0]["detail"]:
+            raise JobBlocked("Recovered video checksum differs. Review this file manually.")
+        with self.store.transaction() as db:
+            self.store._event(db, "sha256", job["id"], self.batch_id, digest)
         save("downloaded", "downloaded", output_path=str(target), file_size=target.stat().st_size,
              downloaded_at=datetime.now(timezone.utc).isoformat(), download_status="validated")
         save("completed", "downloaded")

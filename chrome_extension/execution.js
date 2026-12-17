@@ -47,7 +47,7 @@ async function downloadArtifact(command, run) {
 }
 
 const commands = new Set(["home","open","create","check","prepareSource","submitSource","verifySource",
-  "hasVideo","rename","prepareShort","generate","video","download"]);
+  "hasVideo","rename","prepareShort","generate","generateLater","video","download"]);
 async function executeNotebook(command, tab, session) {
   const {operation, args, deadline, email, page} = command;
   if (!commands.has(operation) || !/^[0-9a-f]{32}$/.test(page) || !email || !(deadline > Date.now()))

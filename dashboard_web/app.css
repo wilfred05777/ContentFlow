@@ -32,6 +32,12 @@ nav summary { color: #cbd5e1; margin-top: var(--s2); padding-inline: var(--s2); 
 main { min-width: 0; padding: var(--s3) max(var(--s3), env(safe-area-inset-right)) max(var(--s8), env(safe-area-inset-bottom)) max(var(--s3), env(safe-area-inset-left)); }
 header, .toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: var(--s2) var(--s3); }
 header { justify-content: space-between; }
+#current-account, #availability, #quick-policy { overflow-wrap: anywhere; max-width: 100%; }
+.brand small { font-size: .7rem; font-weight: 500; }
+#quick-policy, #availability:not(:empty) { padding: .75rem; border-left: 3px solid #18877c; }
+@media (max-width: 640px) {
+  #jobs .toolbar button, header button { min-height: 44px; flex: 1 1 10rem; }
+}
 header label { flex: 0 1 19rem; }
 #project-label, #batch { min-width: 0; max-width: 100%; }
 #batch, #breadcrumb { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }

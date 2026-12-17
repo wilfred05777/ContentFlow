@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ContentFlow Chrome Companion",
-  "version": "0.3.6.1",
+  "version": "0.4.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnQGy0pAh2Juz4b0MR5gBWe9ZMZmdv2sg8H/T3pi+TE2IRq756z+mawAU0TlPiG+fwK8XhjdHGCCJ2SWACaLfXFKfmnt2EdEZ01pC0xkDmXe/e3gDQQTvAbONR1qA1lgk7Q4ikOe3sNOYr9+uLRBnjm3hnDjJ8kXpxzMuPMUc4vVyivSrV3mOj+pNmIUQP5ofyWPEugKCi3PFYBI6I2FEes3z1rBgdU8DF0VOEQ3z/J9qcZcM3mL3tCRVR9mbVeND9GzO7/IAsvbFF9jw5/jaxV9qwgaAo5jrV+MXPq+u1q4NR1vw/wlGkYC0aHKe/SsFpuHQCMYGHsDAXQMjq5fXpwIDAQAB",
   "permissions": [
     "identity",

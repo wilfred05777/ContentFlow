@@ -66,6 +66,7 @@ function recordValues(record) {
   dl.className = "record-details";
   const entries = [
     ...productionFields(record),
+    ...Object.entries(record.metadata || {}),
     ["Source URL", input.source_url && link(input.source_url, input.source_url)],
     ["Generation prompt", input.prompt && node("pre", input.prompt)],
     ["Notebook URL", (record.job?.notebook_url || input.notebook_url) && link(record.job?.notebook_url || input.notebook_url, record.job?.notebook_url || input.notebook_url)],
@@ -107,8 +108,15 @@ function drawRecordPage() {
   const data = recordPage;
   $("quick-rows").replaceChildren(...data.records.map(record => {
     const input = record.inputs;
+    const details = recordPrompt(input.prompt) || node("span");
+    if (record.metadata) {
+      const extra = node("details");
+      extra.append(node("summary","Imported metadata"));
+      for (const [key,value] of Object.entries(record.metadata)) extra.append(node("p",key + " - " + value));
+      details.append(extra);
+    }
     return row(recordTick(record), record.row, input.sequence, input.label,
-      input.source_url && link(input.source_url, input.source_url), recordPrompt(input.prompt),
+      input.source_url && link(input.source_url, input.source_url), details,
       (record.job?.notebook_url || input.notebook_url) && link(record.job?.notebook_url || input.notebook_url, record.job?.notebook_url || input.notebook_url), recordAction(record), recordBadge(record),
       recordFinding(record) || (record.edited ? "Ready · locally edited" : "Ready"),
       record.filename?.replace("{title}", "[video title]"), ...productionFields(record).map(([, value]) => value || null), recordButtons(record));
@@ -173,7 +181,7 @@ function drawExecutionGroups() {
     ["Spreadsheet", quickPlan.source], ["Worksheet", quickPlan.worksheet],
     ["Notebook account", workspaceMode() ? $("workspace-email").textContent || "Unverified workspace" : state.live ? (quickPlan.verified ? quickPlan.verified_account : "Verification required") : "Demo"],
     ["Connection", status], ["Sequences", sequences.join(", ")],
-    ["Batch size", size], ["Filename", pattern],
+    ["Timing", quickPlan.quick.generate_later ? "Generate later only" : "Standard"], ["Batch size", size], ["Filename", pattern],
     ["Validation", quickPicked.size + " eligible selections. " + (recordPage?.totals.invalid || 0) + " invalid and " +
       (recordPage?.totals.registered || 0) + " registered records excluded."]
   ];
@@ -208,7 +216,7 @@ async function loadRecordPage(page = 1) {
   if (!quickPlan) return;
   const plan = quickPlan, path = workspacePath(), request = ++recordRequest;
   const query = new URLSearchParams({
-    page, size: $("record-size").value, search: $("record-search").value, status: $("record-status").value,
+    page, sort: $("record-sort").value, size: $("record-size").value, search: $("record-search").value, status: $("record-status").value,
     eligible_only: $("quick-target").value === "eligible"
   });
   $("record-feedback").textContent = "Loading records…";
@@ -247,6 +255,7 @@ async function previewRecords(page = 1) {
   if ($("quick-sheet").value === "" || !$("quick-config").reportValidity()) return;
   invalidateQuick(false);
   const revision = quickRevision, path = workspacePath(), data = readQuick();
+  const before = executionConnection()?.selection_revision;
   recordPage = null;
   $("quick-preview").disabled = true;
   $("record-selection-help").textContent = "";
@@ -259,6 +268,9 @@ async function previewRecords(page = 1) {
     $("record-source-refresh").hidden = !state?.live || !sourceList.find(s => s.id === data.source_id)?.link;
     $("quick-details").textContent = JSON.stringify({config: plan.config, references: plan.references}, null, 2);
     await loadRecordPage(page);
+    const account = executionConnection();
+    if (plan === quickPlan && account?.verified && before !== account.selection_revision && !account.busy)
+      refreshVerifiedPlan();
   } catch (error) {
     if (revision === quickRevision) $("quick-summary").textContent = error.message;
   } finally {
@@ -388,7 +400,7 @@ $("record-search").oninput = () => {
   clearTimeout(recordSearchTimer);
   recordSearchTimer = setTimeout(() => loadRecordPage(), 220);
 };
-for (const id of ["record-status", "record-size"]) $(id).onchange = () => loadRecordPage();
+for (const id of ["record-status", "record-size", "record-sort"]) $(id).onchange = () => loadRecordPage();
 $("record-page").onchange = () => loadRecordPage(Math.max(1, Number($("record-page").value) || 1));
 $("quick-prev").onclick = () => loadRecordPage(recordPage.page - 1);
 $("quick-next").onclick = () => loadRecordPage(recordPage.page + 1);

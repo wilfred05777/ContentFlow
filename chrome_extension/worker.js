@@ -56,7 +56,8 @@ async function report(message, tab) {
   if (!instance) return {state:"unpaired"};
   const slot = "dashboard-" + tab.id;
   const old = (await chrome.storage.session.get(slot))[slot];
-  const link = old?.session === message.session ? old : {session:message.session};
+  // Reuse only our verification tab. Never carry approval or a batch into a new document.
+  const link = old?.session === message.session ? old : {session:message.session,tabId:old?.tabId};
   const permission = "approval-" + tab.id;
   if (message.action === "authorize") {
     if (!link.token) return {state:"unpaired"};

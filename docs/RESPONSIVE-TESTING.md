@@ -1,5 +1,18 @@
 # Responsive browser verification
 
+## 0.4.0 regression checks
+
+Use a fresh temporary directory for each run. The browser tests use installed Chrome, disposable profiles, local HTTP fixtures and synthetic identities.
+
+~~~powershell
+Set-Location 'C:\AI-Development\ContentFlow'
+$env:CONTENTFLOW_TEST_CHROME='1'
+.\.venv\Scripts\python.exe -m pytest tests -q -p no:cacheprovider
+node --test tests/companion_worker.test.js
+~~~
+
+At mobile width check the account switch, overflow, preserved pre-verification selection, approval reset, source confirmation and reordered Download menu. At desktop width check the project default after switching and the restored mapping. Physical Android and live provider checks remain separate. See [acceptance](V0.4-ACCEPTANCE.md).
+
 ## Windows startup
 
 ```powershell

@@ -1,5 +1,11 @@
 # Chrome Companion and Notebook accounts
 
+## 0.4.0
+
+Reload Companion 0.4.0 in the intended Chrome profile. Pair from the dashboard in that same window. Reopening the same dashboard tab can reuse its verification tab. A new session never inherits a Start grant. Switch Google Account directs you to the current workspace or the dedicated profile picker. To change Chrome profiles, open and pair the dashboard in the intended Chrome window. Verify the observed Notebook email before approving. A stale or verification-only adapter cannot authorize execution.
+
+A generation hold follows the verified email. Check provider availability before clearing it in Google Accounts. Reconnect and verify after an authentication failure. A capacity restriction needs separate resolution. Never rotate accounts to work around limits.
+
 ## Pair an existing Chrome workspace
 
 The v0.3.6 execution update requires Companion version 0.3.6.1 and a restarted backend. Account verification alone never starts work. Local records and history stay available. Your Chrome profile email and the active Notebook account can differ.

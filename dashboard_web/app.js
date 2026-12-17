@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const fields = ["blog_keyword", "blog_url", "sequence", "prompt"];
 const retryable = new Set(["pending", "failed", "blocked", "cancelled"]);
+const resumable = job => retryable.has(job.status) || job.missing_output;
 const selected = new Set();
 let state, projectId = 1, projectEdit = 1, previewInput, refreshVersion = 0;
 let notebookConnection = null, workspaceSession = "", workspaceConnection = null;
@@ -129,13 +130,22 @@ function selectionUI() {
   const connection = executionConnection();
   if (state.live && (!connection?.verified || connection.busy || (workspaceMode() &&
       jobs.some(j => j.provenance?.profile !== connection.selected || j.provenance.email !== connection.verified_account)))) $("start").disabled = true;
-  if (groups.size > 1) $("selection").textContent += " ? choose jobs from one approved plan";
+  const mismatch = state.live && jobs.find(j => j.provenance && (j.provenance.profile !== connection?.selected ||
+    j.provenance.email !== connection?.verified_account));
+  const held = state.live && typeof lastRestriction !== "undefined" && lastRestriction &&
+    lastRestriction.account === connection?.verified_account && jobs.some(j =>
+      j.provenance?.action !== "queue_download" && ["pending","source_intent","source_verified","notebook_created"].includes(j.checkpoint));
+  if (held || mismatch) $("start").disabled = true;
+  if ($("start").disabled) $("selection").textContent += " - " + (active() ? "Wait for the current batch." :
+    held ? "Check the generation hold in Google Accounts." : !selected.size ? "Select eligible jobs." : groups.size > 1 ? "Choose jobs from one approved plan." :
+    selected.size > limit ? "Select at most " + limit + " jobs." : mismatch ?
+      "Verify the original profile for " + (mismatch.provenance.email || mismatch.account) : "Verify the Notebook connection.");
 }
 
 function active() { return ["running", "paused"].includes(state.batch?.status); }
 
 const jobLabels = {
-  pending: "Pending", queued: "Pending", opening_notebook: "Opening notebook", notebook_created: "Notebook created",
+  pending: "Pending", queued: "Queued", opening_notebook: "Opening notebook", notebook_created: "Notebook created",
   running: "Running", paused: "Paused", blocked: "Blocked",
   source_importing: "Importing source", source_verified: "Source ready", generation_submitted: "Generation submitted",
   generating: "Generating", video_ready: "Video ready", downloading: "Downloading", validating: "Validating",
@@ -144,7 +154,7 @@ const jobLabels = {
   ready: "Video ready", validated: "Validated"
 };
 const jobLabel = value => jobLabels[value] || value;
-const dateTime = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
+const dateTime = new Intl.DateTimeFormat(undefined, {timeZone:"Asia/Manila", dateStyle: "medium", timeStyle: "short"});
 
 function timestamp(value) {
   if (!value) return node("span", "Time unavailable");
@@ -180,7 +190,7 @@ function renderJobs() {
     tick.type = "checkbox";
     tick.setAttribute("aria-label", "Select sequence " + job.sequence);
     tick.checked = selected.has(job.id);
-    tick.disabled = !retryable.has(job.status);
+    tick.disabled = !resumable(job);
     function choose(checked) {
       if (checked) selected.add(job.id); else selected.delete(job.id);
       document.querySelectorAll(`input[data-job-selection="${job.id}"]`).forEach(box => box.checked = checked);
@@ -192,7 +202,7 @@ function renderJobs() {
     const open = $("job-rows").querySelector(`details[data-job="${job.id}"]`)?.open;
     detail.dataset.job = job.id;
     detail.open = Boolean(open);
-    detail.append(node("summary", "Details"), node("pre", job.prompt), node("p", "Checkpoint " + job.checkpoint));
+    detail.append(node("summary", "Details"), node("p", job.account), timestamp(job.updated_at), node("pre", job.prompt), node("p", "Checkpoint " + job.checkpoint));
     if (job.provenance) {
       const p = job.provenance;
       detail.append(node("p", [p.workflow, p.source, p.worksheet, "Row " + job.record_id].join(" ? ")),
@@ -202,9 +212,15 @@ function renderJobs() {
     const sourceStatus = job.provenance?.action === "queue_download" ? "Existing video only"
       : job.checkpoint === "source_intent" ? "Import requested"
       : ["pending", "notebook_intent", "notebook_created"].includes(job.checkpoint) ? "Pending" : "Source ready";
-    const status = job.status === "blocked"
+    const status = active() && state.batch.id === job.batch_id && state.batch.status === "paused" && !resumable(job) && job.status !== "completed" ? "Paused" :
+      resumable(job) && /sign.in|authentication|account missing|account changed/i.test(job.error || "") ? "Authentication required" :
+      resumable(job) && ["generation_intent","notebook_intent","source_intent"].includes(job.checkpoint) ? "Recovery required" :
+      job.status === "validating" && job.checkpoint === "notebook_intent" ? "Creating notebook" :
+      job.missing_output ? "Recovery required - MP4 missing" :
+      job.status !== "completed" && ["video_ready","downloading","downloaded"].includes(job.checkpoint) && resumable(job) ? "Generated - recover download" :
+      job.status === "blocked"
       ? (/maximum number of notebooks|notebook limit|capacity/i.test(job.error) ? "Blocked by Notebook account capacity"
-        : /quota|HTTP 429/i.test(job.error) ? "Blocked by service limit" : "Requires manual intervention")
+        : /quota|HTTP 429/i.test(job.error) ? "Quota reached" : "Requires manual intervention")
       : jobLabel(job.status);
     const card = node("article");
     card.className = "record-card";
@@ -227,6 +243,7 @@ function renderJobs() {
     mobileDetails.append(node("summary", "Job details"), node("p", "Source " + sourceStatus),
       updated, link(job.notebook_url, job.notebook_url),
       node("p", job.output_path?.split(/[\\/]/).pop()), node("pre", job.prompt));
+    mobileDetails.append(node("p",job.account));
     card.append(title, node("h3", job.blog_keyword || "Job " + job.id), node("p", job.error), mobileDetails);
     cards.push(card);
     return row(tick, job.sequence, job.blog_keyword, link(job.blog_url, job.blog_url), detail,
@@ -248,7 +265,7 @@ function render() {
   const projectBatchActive = active() && projectBatch?.id === state.batch.id;
   if (active() && !projectBatchActive) $("batch").textContent += " · Another project has an active batch";
   for (const id of selected) {
-    if (!state.jobs.some(job => job.id === id && retryable.has(job.status))) selected.delete(id);
+    if (!state.jobs.some(job => job.id === id && resumable(job))) selected.delete(id);
   }
   const counts = [
     ["Projects", state.metrics.projects],
@@ -270,18 +287,19 @@ function render() {
     button.disabled = (workspaceMode() && !workspaceConnection?.controls) || !projectBatchActive || (button.dataset.batch === "pause" && status === "paused")
       || (button.dataset.batch === "resume" && status !== "paused");
   });
-  const jobKey = projectId + ":" + JSON.stringify(state.jobs.map(job => [job.id, job.status, job.updated_at, job.error, job.checkpoint, job.output_path]));
+  const jobKey = projectId + ":" + status + ":" + JSON.stringify(state.jobs.map(job => [job.id, job.status, job.updated_at, job.error, job.checkpoint, job.output_path, job.missing_output]));
   if (jobKey !== jobRenderKey) {
     jobRenderKey = jobKey;
     renderJobs();
   } else selectionUI();
   const totals = [
-    ["Pending", ["pending", "queued"]], ["Running", ["validating", "opening_notebook", "notebook_created",
+    ["Pending", ["pending"]], ["Queued", ["queued"]], ["Running", ["validating", "opening_notebook", "notebook_created",
       "source_importing", "source_verified", "video_ready", "downloading", "validating_video", "downloaded"]],
     ["Generating", ["generating", "generation_submitted"]], ["Completed", ["completed"]],
     ["Failed", ["failed"]], ["Blocked", ["blocked"]]
   ];
   $("job-summary").replaceChildren(...totals.map(([label, statuses]) =>
+    label === "Completed" ? node("p", "Completed " + state.downloads.length) :
     node("p", label + " · " + state.jobs.filter(job => statuses.includes(job.status)).length)));
   if (typeof updateQuickStart === "function") updateQuickStart();
   if (typeof drawNotebookConnection === "function") drawNotebookConnection();
@@ -345,7 +363,9 @@ $("video-dialog").onclose = () => {
 };
 
 function renderEvents() {
-  const formatEvent = event => node("li", [event.created_at, event.status,
+  const formatEvent = event => node("li", [timestamp(event.created_at).textContent, event.previous_status, event.status,
+    event.batch_id && "Batch " + event.batch_id, event.record_id && "Row " + event.record_id,
+    event.attempts && "Attempts " + event.attempts,
     event.job_id ? "Job " + event.job_id : "", event.detail].filter(Boolean).join(" · "));
   $("recent").replaceChildren(...state.events.slice(0, 6).map(formatEvent));
   const severity = {"failed": 2, "blocked": 1, "interrupted": 1};
@@ -480,10 +500,15 @@ $("import-selected").onclick = perform(async () => {
 for (const id of ["log-batch", "log-job"]) $(id).oninput = () => { if (state) render(); };
 for (const id of ["search", "status-filter", "workflow-filter", "first", "last"]) $(id).oninput = () => renderJobs();
 $("clear-selection").onclick = () => { selected.clear(); renderJobs(); };
-for (const [id, predicate] of [["select-pending", job => job.status === "pending"], ["select-range", job => retryable.has(job.status)]]) {
+for (const [id, predicate] of [
+  ["select-generated", j => resumable(j) && (j.missing_output || ["video_ready","downloaded","downloading"].includes(j.checkpoint) || j.provenance?.action === "queue_download")],
+  ["select-failed", j => j.status === "failed"],
+  ["select-recovery", j => j.missing_output || ["blocked","cancelled"].includes(j.status)],
+  ["select-unfinished", resumable], ["select-pending", job => job.status === "pending"], ["select-range", job => retryable.has(job.status)]]) {
   $(id).onclick = () => {
     selected.clear();
     const jobs = visibleJobs().filter(predicate);
+    $("notice").textContent = jobs.length ? "Review the first matching plan and click Start selected batch to approve." : "No matching visible jobs. Check the filters.";
     const group = jobs[0]?.provenance?.plan_id;
     jobs.filter(job => job.provenance?.plan_id === group)
       .slice(0, jobs[0]?.provenance?.batch_size ?? projectBatchSize()).forEach(job => selected.add(job.id));
@@ -494,7 +519,7 @@ $("start").onclick = perform(async () => {
   if (workspaceMode() && !workspaceConnection?.verified) throw new Error($("workspace-status").textContent);
   const currentProject = projectId, ids = [...selected];
   const sequences = state.jobs.filter(job => selected.has(job.id)).map(job => job.sequence).join(", ");
-  const downloadOnly = state.jobs.filter(job => selected.has(job.id)).every(job => job.provenance?.action === "queue_download");
+  const downloadOnly = state.jobs.filter(job => selected.has(job.id)).every(job => job.provenance?.action === "queue_download" || job.missing_output || ["video_ready","downloading","downloaded"].includes(job.checkpoint));
   const operation = downloadOnly ? "Open the selected notebooks and download their completed videos."
     : "Create or resume notebooks, import article URLs, submit exact prompts for Short videos, and download completed videos.";
   const connection = executionConnection(), notebookProfile = connection?.selected;

@@ -18,6 +18,8 @@ ERRORS = {
     "mismatch": "Notebook account changed or is not visible. Verify the intended workspace again.",
     "closed": "The assigned Notebook tab closed or changed. Check the job before resuming.",
     "capacity": "Notebook capacity reached. Resolve the limit on this account.",
+    "weekly": "Weekly usage limit reached. Generation quota unavailable.",
+    "general": "AI usage limit reached. Generation quota unavailable.",
     "quota": "Generation quota reached. Wait for provider availability.",
     "restricted": "Google sign-in or an account restriction requires attention.",
     "control": "The expected Notebook control was unavailable or ambiguous. Inspect the assigned tab.",
@@ -34,6 +36,7 @@ class Channel:
         self.delivery = asyncio.Queue()
         self.revision = secrets.token_hex(16)
         self.block = None
+        self.restrict = None
         self.seen = 0.0
 
     def invalidate(self, reason):
@@ -53,6 +56,7 @@ class Channel:
     async def call(self, settings, page, operation, **args):
         if settings["selection_revision"] != self.revision or time.monotonic() - self.seen > 25:
             raise AccountBlocked("Workspace disconnected or changed. Reconnect and verify the account.")
+        self.restrict = settings.get("_restrict")
         key = secrets.token_hex(16)
         future = asyncio.get_running_loop().create_future()
         self.pending[key] = future
@@ -66,7 +70,7 @@ class Channel:
         finally:
             self.pending.pop(key, None)
         if result.error:
-            error = AccountBlocked if result.error in {"capacity", "quota", "mismatch", "restricted", "closed", "approval"} else JobBlocked
+            error = AccountBlocked if result.error in {"capacity", "quota", "weekly", "general", "mismatch", "restricted", "closed", "approval"} else JobBlocked
             raise error(ERRORS.get(result.error, ERRORS["control"]))
         return result.value
 
@@ -152,7 +156,7 @@ class CompanionPage:
         await self.call("prepareShort", prompt=prompt)
 
     async def submit_generation(self):
-        await self.call("generate", prompt=self.prompt)
+        await self.call("generateLater" if self.settings.get("generate_later") else "generate", prompt=self.prompt)
 
     async def wait_video(self, generating, gate, *, existing_only=False, expected_title=None):
         limit = self.settings["navigation_ms"]/1000 if existing_only else self.settings["generation_seconds"]

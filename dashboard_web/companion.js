@@ -32,7 +32,7 @@ function displayWorkspace(result) {
     "Execution adapter unavailable. Reload ContentFlow Chrome Companion in chrome://extensions, then reload this dashboard.";
   if (previous?.selection_revision !== workspaceConnection?.selection_revision ||
       previous?.verified !== workspaceConnection?.verified) {
-    $("quick-approval").checked = false;
+    refreshVerifiedPlan();
     selected.clear();
   }
   $("use-dedicated").disabled = $("workspace-reconnect").disabled = Boolean(state && active() && result.controls);
@@ -52,7 +52,9 @@ async function pollWorkspace() {
       if (!workspaceMode()) return;
       workspacePanel.dataset.session = workspaceSession = data.session;
     }
+    const session = workspaceSession;
     const result = await api("companion/status", "POST");
+    if (workspaceSession !== session) return;
     if (workspaceMode()) {
       const previous = $("workspace-email").textContent;
       displayWorkspace(result);
@@ -75,10 +77,57 @@ $("use-dedicated").onchange = perform(async () => {
   workspaceSession = "";
   workspaceConnection = null;
   selected.clear();
-  invalidateQuick();
+  invalidateQuick(false);
   draftPlan = null;
   $("approve-plan").disabled = true;
   await Promise.all([refresh(), refreshNotebook(), pollWorkspace()]);
 });
 window.setInterval(pollWorkspace, 1500);
 pollWorkspace();
+
+let availabilityRequest = "", lastRestriction = null;
+function showAccountStatus() {
+  const account = executionConnection();
+  $("switch-account").hidden = !state?.live;
+  $("switch-account").textContent = workspaceMode() ? "Switch Google Account" : "Manage Notebook account";
+  $("switch-account").disabled = Boolean(state && active());
+  $("current-account").textContent = !state?.live ? "Demo" : account?.verified ?
+    "Verified - " + account.verified_account : "Notebook unverified";
+  const key = account?.verified ? JSON.stringify([account.selected, account.selection_revision, state?.batch?.status, state?.batch?.id]) : "";
+  if (key === availabilityRequest) return;
+  availabilityRequest = key;
+  lastRestriction = null;
+  $("review-limit").hidden = true;
+  $("availability").textContent = key ? "Generation availability unknown until checked by Google." : "";
+  if (!key) return;
+  api("availability").then(info => {
+    if (key !== availabilityRequest) return;
+    if (!info || info.kind === "reviewed") { lastRestriction = null; return; }
+    lastRestriction = info;
+    $("availability").textContent = info.message + " - " + timestamp(info.observed).textContent +
+      (info.reset ? " - Resets " + timestamp(info.reset).textContent + " Manila" : " - Reset time unavailable");
+    $("review-limit").hidden = active();
+  }).catch(error => { if (key === availabilityRequest) $("availability").textContent = error.message; });
+}
+$("review-limit").onclick = perform(async () => {
+  if (!confirm("Has Google restored generation for " + lastRestriction.account + "? This clears the local hold only.")) return;
+  await api("availability/review?" + new URLSearchParams({selection_revision:executionConnection().selection_revision,
+    observed:lastRestriction.observed}), "POST");
+  lastRestriction = null;
+  availabilityRequest = readinessKey = "";
+  $("quick-approval").checked = false;
+  updateQuickStart();
+});
+$("accounts-nav").onclick = () => {
+  show("quick");
+  $(workspaceMode() ? "workspace-panel" : "advanced-notebook").scrollIntoView({block:"center"});
+};
+$("switch-account").onclick = () => {
+  $("accounts-nav").click();
+  $("advanced-notebook").open = true;
+  if (!workspaceMode()) $("notebook-switch").click();
+  else {
+    $("notice").textContent = "Pair the intended Chrome window, or select a dedicated browser below.";
+    $("use-dedicated").focus();
+  }
+};
