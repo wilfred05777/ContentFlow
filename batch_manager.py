@@ -19,6 +19,34 @@ class JobBlocked(Exception):
     pass
 
 
+CONTROL_ERRORS = {
+    "generate": "Generate button unavailable or ambiguous.",
+    "generateLater": "Generate later button unavailable or ambiguous.",
+    "rename": "Notebook title field unavailable or ambiguous.",
+    "sourcePanel": "Sources panel not found or ambiguous.",
+    "webMode": "Web mode could not be verified.",
+    "sourceInput": "Source search input not found or ambiguous.",
+    "sourceValue": "Source input value verification failed.",
+    "sourceSubmit": "Source submission button unavailable or ambiguous.",
+    "sourceResults": "Search results did not uniquely identify the intended website.",
+    "sourceImport": "Import selected source button unavailable.",
+    "sourceAttachment": "Source import did not complete or no unique registered URL was found.",
+    "website": "Website URL import dialog unavailable.",
+    "studio": "Video Overview customization unavailable.",
+    "short": "Short format unavailable.",
+    "prompt": "Generation prompt verification failed.",
+}
+
+
+class ControlFailure(JobBlocked):
+    def __init__(self, operation, code, count=0, phase="locating"):
+        if code == "control" and operation in CONTROL_ERRORS:
+            code = operation
+        self.diagnostic = dict(operation=operation, expected=code if code in CONTROL_ERRORS else "control",
+                               candidates=count, state=phase)
+        super().__init__(operation + " - " + CONTROL_ERRORS.get(code, "Required control unavailable or ambiguous."))
+
+
 class AccountBlocked(JobBlocked):
     pass
 
@@ -254,6 +282,13 @@ class BatchManager:
                                 restrict(str(error))
                             self.account_block = str(error)
                             self.store.transition(job_id, "blocked", error=str(error))
+                        except ControlFailure as error:
+                            from notebook_workflow import notebook_url
+                            record = dict(error.diagnostic, job_id=job_id, reason=str(error),
+                                          notebook_url=notebook_url(self.store.job(job_id)["notebook_url"] or ""))
+                            with self.store.transaction() as db:
+                                self.store._event(db, "control_diagnostic", job_id, batch, json.dumps(record))
+                            self.store.transition(job_id, "blocked", error=str(error))
                         except JobBlocked as error:
                             self.store.transition(job_id, "blocked", error=str(error))
                         except sqlite3.IntegrityError as error:
@@ -346,7 +381,9 @@ class BatchManager:
         if stage == "notebook_created":
             async def source():
                 await page.check_account()
-                await page.prepare_source(job["blog_url"])
+                route = await page.prepare_source(job["blog_url"])
+                if route == "observing":
+                    return
                 save("source_importing", "source_intent")
                 await page.submit_source()
 

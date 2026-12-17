@@ -1,11 +1,12 @@
 import asyncio
 import re
+from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
 from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, async_playwright
 
-from batch_manager import AccountBlocked, JobBlocked
+from batch_manager import AccountBlocked, JobBlocked, ControlFailure
 from browser_worker import CREATE_NAME, NOTEBOOK_LIMIT, SIGN_IN_NAME, interface_state
 from config import NOTEBOOK_HOSTS, NOTEBOOK_URL, BrowserConfig
 from download_manager import artifact_rows, download_video, record_stage
@@ -14,7 +15,6 @@ from video_inspection import DOWNLOAD_LABEL, MENU_LABEL, VIDEO_LABEL, VIDEO_LIMI
 NOTEBOOK_PATH = re.compile(r"/notebook/[0-9a-f-]+/?", re.I)
 RESTRICTION = re.compile(r"access denied|your account (?:does not have access|is restricted)|verify (?:that )?you.re human", re.I)
 ARTIFACTS = "artifact-library-item, :is(article, [role=article], li, [role=listitem], [role=row]):not(artifact-library-item *)"
-WEB_SEARCH = re.compile(r"^Search the web for new sources$", re.I)
 VIDEO_FAILED = re.compile(r"generation failed|failed to generate", re.I)
 VIDEO_PENDING = re.compile(r"^(Generating|Processing|In progress|Queued)", re.I)
 
@@ -137,37 +137,34 @@ class NotebookPage:
         if not self.expected_notebook:
             raise JobBlocked("Existing notebook identity could not be confirmed.")
 
+    async def source_step(self, operation, url, route=None):
+        # Use the same state machine as the Companion, alongside Playwright identity checks.
+        await self.check_account()
+        script = Path(__file__).with_name("chrome_extension").joinpath("notebook.js").read_text(encoding="utf-8-sig")
+        command = dict(operation=operation, email=self.settings["verified_account"],
+                       args=dict(source=url, url=notebook_url(self.page.url), route=route))
+        result = await asyncio.wait_for(self.page.evaluate(
+            "command => { " + script + "\nreturn notebookStep({...command,deadline:Date.now()+26500}); }", command), 30)
+        if result.get("error"):
+            code = result["error"]
+            if code in {"quota","weekly","general","capacity","mismatch","restricted","closed"}:
+                from companion_execution import ERRORS
+                if result.get("limit") and self.settings.get("_restrict"):
+                    self.settings["_restrict"](result["limit"])
+                raise AccountBlocked(ERRORS[code])
+            raise ControlFailure(operation, code, result.get("candidates",0), result.get("phase","locating"))
+        return result["value"]
+
     async def prepare_source(self, url):
-        field = await unique(self.page.get_by_role("textbox", name=WEB_SEARCH).or_(
-            self.page.get_by_placeholder(WEB_SEARCH),
-        ), "Web source search", self.timeout)
-        option = await unique(self.page.get_by_role("button", name="Web", exact=True).or_(
-            self.page.get_by_role("radio", name="Web", exact=True),
-        ), "Web source mode", self.timeout)
-        await option.click()
-        await field.fill(url)
-        self.source_field = field
+        self.source_url = url
+        self.source_route = await self.source_step("prepareSource", url)
+        return self.source_route
 
     async def submit_source(self):
-        await self.check_account()
-        await self.source_field.press("Enter")
+        await self.source_step("submitSource", self.source_url, self.source_route)
 
     async def verify_source(self, url):
-        # Require the exact source URL on a source link, never a substring or a search result title.
-        sources = self.page.get_by_role("region", name="Sources", exact=True).or_(
-            self.page.get_by_role("complementary", name="Sources", exact=True),
-        )
-        deadline = asyncio.get_running_loop().time() + self.timeout / 1000
-        while asyncio.get_running_loop().time() < deadline:
-            await self.check_account()
-            if await sources.filter(visible=True).count() == 1:
-                links = await sources.get_by_role("link").filter(visible=True).evaluate_all(
-                    "(links) => links.map(link => [link.href, link.textContent.trim()])",
-                )
-                if sum(href == url and bool(title) for href, title in links) == 1:
-                    return True
-            await asyncio.sleep(.5)
-        return False
+        return await self.source_step("verifySource", url) == "verified"
 
     async def rename(self, prefix):
         field = await unique(self.page.get_by_role("textbox", name=re.compile(r"^Notebook title$", re.I)),
@@ -181,7 +178,7 @@ class NotebookPage:
         studio = self.page.get_by_role("region", name="Studio", exact=True).or_(
             self.page.get_by_role("complementary", name="Studio", exact=True),
         )
-        customize = await unique(studio.get_by_role("button", name=re.compile(r"^Customi[sz]e Video Overview$")),
+        customize = await unique(studio.get_by_role("button", name=re.compile(r"^(?:Customi[sz]e|Edit) Video Overview$", re.I)),
                                  "Customize Video Overview", self.timeout)
         await customize.click()
         panel = await unique(self.page.get_by_role("dialog", name=re.compile(r"Video Overview", re.I)),
@@ -190,7 +187,7 @@ class NotebookPage:
         await short.check()
         if not await short.is_checked():
             raise JobBlocked("Short format could not be confirmed.")
-        topic = await unique(panel.get_by_role("textbox", name=re.compile(r"^Customi[sz]ed topic$", re.I)),
+        topic = await unique(panel.get_by_role("textbox", name=re.compile(r"^(?:Customi[sz]ed topic|Custom instructions|What should the AI hosts focus on.*)$", re.I)),
                              "Customised topic", self.timeout)
         await topic.fill(prompt)
         if await topic.input_value() != prompt:

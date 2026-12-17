@@ -1,5 +1,18 @@
 # ContentFlow
 
+## 0.4.1 - Notebook source import
+
+Stop the dashboard with Ctrl+C and reload the existing unpacked Chrome Companion in chrome://extensions. Confirm 0.4.1. Keep the original profile and extension data. Restart in PowerShell.
+
+~~~powershell
+Set-Location 'C:\AI-Development\ContentFlow'
+.\.venv\Scripts\python.exe .\dashboard.py --live
+~~~
+
+Open http://127.0.0.1:8765/ in that profile, pair the Companion and verify the displayed Notebook email. The v2 adapter is required. Quick Start uses the mapped URL directly. For a registered job open Production Queue, clear previous selections, select only the intended sequence, review its notebook, account and destination, then use Start selected batch and approve. Never reimport a row to recover its notebook.
+
+Source preparation checks for the saved website first, avoids switching an already selected Web mode, and uses a scoped submission button or the Website dialog. Verification requires matching source metadata after processing. A redirect requires explicit evidence of the original URL. Review ambiguous outcomes in the notebook before retrying. The Logs view includes control_diagnostic events with the operation, expected control, candidate count, phase and canonical notebook link. No schema changes.
+
 ## 0.4.0 - Local production queue
 
 Start the isolated demo in Windows PowerShell.

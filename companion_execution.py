@@ -8,11 +8,11 @@ import shutil
 from tempfile import TemporaryDirectory
 import time
 
-from batch_manager import AccountBlocked, JobBlocked
+from batch_manager import AccountBlocked, JobBlocked, ControlFailure, CONTROL_ERRORS
 from download_manager import existing_result, TRANSFER_TIMEOUT_SECONDS
 from notebook_workflow import notebook_url
 
-ADAPTER = "notebook-v1"
+ADAPTER = "notebook-v2"
 ERRORS = {
     "approval": "No current Start Batch click in this dashboard. Reload the Companion and approve again.",
     "mismatch": "Notebook account changed or is not visible. Verify the intended workspace again.",
@@ -70,6 +70,8 @@ class Channel:
         finally:
             self.pending.pop(key, None)
         if result.error:
+            if result.error in CONTROL_ERRORS or result.error == "control":
+                raise ControlFailure(operation, result.error, result.candidates, result.phase)
             error = AccountBlocked if result.error in {"capacity", "quota", "weekly", "general", "mismatch", "restricted", "closed", "approval"} else JobBlocked
             raise error(ERRORS.get(result.error, ERRORS["control"]))
         return result.value
@@ -134,10 +136,11 @@ class CompanionPage:
 
     async def prepare_source(self, url):
         self.source = url
-        await self.call("prepareSource", source=url)
+        self.route = await self.call("prepareSource", source=url)
+        return self.route
 
     async def submit_source(self):
-        await self.call("submitSource", source=self.source)
+        await self.call("submitSource", source=self.source, route=self.route)
 
     async def verify_source(self, url):
         return await self.call("verifySource", source=url) == "verified"

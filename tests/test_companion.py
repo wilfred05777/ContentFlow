@@ -128,7 +128,7 @@ def call(base, path, data, key="", token="", expected=200):
 
 def paired(key):
     return dict(session=key, instance="d"*32, state="homepage", email="test@example.com",
-                notebook="test@example.com", adapter="notebook-v1")
+                notebook="test@example.com", adapter="notebook-v2")
 
 
 @pytest.mark.parametrize("block", [False, True])
@@ -264,8 +264,10 @@ def test_chrome_workspace_approval_and_notebook_controls(tmp_path, monkeypatch):
             tab.set_default_timeout(7000)
             html = """<button aria-label="Google Account: Tester (test@example.com)">User</button>
             <button onclick="window.created=true">Create notebook</button>
-            <input placeholder="Search the web for new sources" onkeydown="window.entered=event.key">
-            <button>Web</button><aside aria-label="Sources"><a href="https://example.com/1">Example</a></aside>
+            <aside aria-label="Sources"><input placeholder="Search the web for new sources" onkeydown="window.entered=event.key">
+            <button onclick="window.opened=true">Web</button>
+            <button aria-label="Search" onclick="window.submitted=true;document.querySelector('a').hidden=false">Go</button>
+            <a hidden href="https://example.com/1">Example</a></aside>
             <input aria-label="Notebook title" value="Fixture">
             <section aria-label="Studio"><button onclick="document.querySelector('dialog').showModal()">Customize Video Overview</button></section>
             <dialog aria-label="Video Overview"><label><input type="radio">Short</label>
@@ -283,7 +285,7 @@ def test_chrome_workspace_approval_and_notebook_controls(tmp_path, monkeypatch):
             source = "https://example.com/1"
             for action in ("prepareSource","submitSource","verifySource"):
                 assert "error" not in step(action,source=source)
-            assert tab.evaluate("window.entered") == "Enter"
+            assert tab.evaluate("window.submitted && !window.opened && !window.entered")
             assert step("hasVideo") == {"value":"no"}
             assert step("rename",prefix="01-FBE") == {"value":"ok"}
             prompt = "  Keep spacing.\nSecond line!  "

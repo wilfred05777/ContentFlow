@@ -77,7 +77,7 @@ async function report(message, tab) {
     const response = await fetch(dashboard + "api/companion/report", {
       method:"POST", credentials:"omit", redirect:"error", headers, signal:AbortSignal.timeout(10000),
       body:JSON.stringify({session:link.session, instance, email:email || "", ...observation,
-        adapter:"notebook-v1",reply:replies.shift()})
+        adapter:"notebook-v2",reply:replies.shift()})
     });
     if (!response.ok) return {state:"error"};
     const data = await response.json();

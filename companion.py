@@ -22,6 +22,8 @@ class Reply(BaseModel):
     value: str = Field(default="", max_length=2048)
     error: str = Field(default="", max_length=32)
     limit: str = Field(default="", max_length=180)
+    candidates: int = Field(default=0, ge=0, le=100000)
+    phase: Literal["locating","preparing","website","submitting","searching","importing","verifying"] = "locating"
 
 
 class Observation(BaseModel):
